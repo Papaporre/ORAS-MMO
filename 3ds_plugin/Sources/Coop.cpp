@@ -20,10 +20,18 @@ namespace Coop {
 static const u32  FN_BATTLE_UPDATE = 0x003DAF30;   // EventBattleCall::Update(this, GameSystem*)
 static const u8   COOP_BTYPE = 3;                  // EVENT_*: 1 Kampf / 2 Tausch / 3 Koop-Trainerkampf
 static const char MAGIC[] = "KOOP1";
+#ifndef KOOP_BUILD
+#define KOOP_BUILD lokal
+#endif
+#define KOOP_STR2(x) #x
+#define KOOP_STR(x) KOOP_STR2(x)
+static const char BUILD[] = KOOP_STR(KOOP_BUILD);  // dieselbe Nummer wie im Launcher
 static const size_t MAGIC_LEN = 5;                 // danach darf ein Zeichen mit dem eigenen Zustand folgen
 static const u8   ACK_BTYPE = 4;                   // EVENT_RESP: "Frage ist angekommen" + Zustand
 static const u8   HERE_BTYPE = 5;                  // EVENT_RESP: "ich bin bei dir"
-enum { ACK_HOOK = 1, ACK_CANJOIN = 2 };
+static const u8   STEP_BTYPE = 6;                  // EVENT_RESP: Stand des Teleports (ein Buchstabe), fuer Anzeige und Log des Hosts
+enum Step : char { STEP_READY = 'r', STEP_GOING = 'g', STEP_STILL = 't', STEP_LOST = 'x', STEP_NOSPOT = 'n', STEP_NOWARP = 'v' };
+enum { ACK_HOOK = 1, ACK_CANJOIN = 2, ACK_WARP = 4 };
 
 static Mutex s_mutex;
 static Logic s_logic;
@@ -35,6 +43,7 @@ static char  s_toast[48] = "";
 static u64   s_toastAt = 0;
 static u64   s_waitFrom = 0, s_ackAt = 0;         // Host: wartet seit / letzte Bestaetigung des Partners
 static u8    s_ack = 0;
+static char  s_step = 0, s_otherBuild[8] = "";
 
 // ---- Teleport. Native MapChange des Spiels: legt EventMapChangeDefault an, dasselbe Ereignis wie bei Tueren.
 static const u32 FN_MAP_CHANGE = 0x003D5EC8;       // (GS*, u16 zone, vec3*, u8 dir, 0, 0, 0, 1, 0, 1) -> Ereignis
@@ -83,6 +92,23 @@ static u8 FindPartner(u8 keep, char *name, size_t cap) {
     return 0;
 }
 
+static void Tell(u8 to, char step) {
+    char m[8];
+    snprintf(m, sizeof(m), "%s%c", MAGIC, step);
+    if (to) UiSendSimple(MMO_PKT_EVENT_RESP, to, STEP_BTYPE, m);
+}
+static const char *StepText(char c) {
+    switch (c) {
+        case STEP_READY:  return "bereit, wartet auf Stillstand";
+        case STEP_GOING:  return "Kartenwechsel gestartet";
+        case STEP_STILL:  return "abgebrochen: stand 20 s nicht frei";
+        case STEP_LOST:   return "Kartenwechsel ohne Ankunft";
+        case STEP_NOSPOT: return "kein Teleport: Ort des Hosts geht nicht";
+        case STEP_NOWARP: return "kein Teleport: Spielversion passt nicht";
+        default:          return "?";
+    }
+}
+
 // Mit Lock aufrufen
 static void EndTrip() { s_trip = T_NONE; }
 static void Arrive(u64 now, u8 &tell) {
@@ -93,7 +119,8 @@ static void Arrive(u64 now, u8 &tell) {
 }
 
 bool GameFrame(bool free, u16 zone, u64 now) {
-    u8 tell = 0;
+    u8 tell = 0, stepTo = 0;
+    char step = 0;
     bool warp = false;
     {
         Lock l(s_mutex);
@@ -102,13 +129,14 @@ bool GameFrame(bool free, u16 zone, u64 now) {
             Game::LocalState st = Game::Snapshot();
             still = free && st.valid && OnFoot(st) && st.moveState == MOVE_IDLE ? still + 1 : 0;
             if (still >= 5) { still = 0; warp = true; }
-            else if (now - s_tripAt > 20000) { Toast("Teleport abgebrochen", ""); EndTrip(); }
+            else if (now - s_tripAt > 20000) { Toast("Teleport abgebrochen", ""); step = STEP_STILL; stepTo = s_tripHost; EndTrip(); }
         } else if (s_trip == T_GOING) {
             if (free && zone != 0xFFFF && now - s_tripAt > 1200) Arrive(now, tell);
-            else if (now - s_tripAt > 20000) { Log::Write("koop: Teleport ohne Ankunft (Zone %u)", (unsigned)zone); EndTrip(); }
+            else if (now - s_tripAt > 20000) { Log::Write("koop: Teleport ohne Ankunft (Zone %u)", (unsigned)zone); step = STEP_LOST; stepTo = s_tripHost; EndTrip(); }
         }
     }
     if (tell) UiSendSimple(MMO_PKT_EVENT_RESP, tell, HERE_BTYPE, MAGIC);
+    if (step) { Tell(stepTo, step); Log::Write("koop: %s", StepText(step)); }
     return warp;
 }
 
@@ -121,9 +149,11 @@ void Warp(u32 gs) {
         s_trip = T_GOING;
         s_tripAt = osGetTime();
     }
+    if (!s_tripHome) Tell(s_tripHost, STEP_GOING);
     float pos[3] = { t.x, t.z, t.y };                      // Spiel: x, Hoehe, y
     Log::Write("koop: Teleport nach Zone %u (%.1f, %.1f, %.1f) Richtung %u", (unsigned)t.zone, (double)t.x, (double)t.y, (double)t.z, (unsigned)t.dir);
-    ((MapChangeFn)FN_MAP_CHANGE)(gs, t.zone, pos, t.dir, 0, 0, 0, 1, 0, 1);
+    void *ev = ((MapChangeFn)FN_MAP_CHANGE)(gs, t.zone, pos, t.dir, 0, 0, 0, 1, 0, 1);
+    Log::Write("koop: Ereignis angelegt %08lX", (unsigned long)(u32)ev);
 }
 
 static bool TrainerBattleNotStarted(u32 ev) {
@@ -151,7 +181,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
             Lock l(s_mutex);
             begin = s_logic.HostState() == Logic::H_IDLE;
             hold = s_logic.Hold(partner, osGetTime(), o);
-            if (hold && begin) { s_waitFrom = osGetTime(); s_ackAt = 0; s_ack = 0; }
+            if (hold && begin) { s_waitFrom = osGetTime(); s_ackAt = 0; s_ack = 0; s_step = 0; s_otherBuild[0] = 0; }
             if (hold) App::AsciiFold(name, s_partnerName, sizeof(s_partnerName));
         }
         if (hold && begin) Log::Write("koop: Trainerkampf haelt an, frage J%u", (unsigned)partner);
@@ -163,7 +193,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 2 (Teleport)");
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 2 (Teleport), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     for (int i = 0; i < 4; i++) {
@@ -190,8 +220,8 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
     if (p.anim != App::MyId()) return true;                // Koop-Paket, aber nicht fuer mich
     u8 id = p.player_id;
     if (p.type == MMO_PKT_EVENT_REQ) {                     // dem Host sofort sagen, dass die Frage ankam
-        char m[8];
-        snprintf(m, sizeof(m), "%s%c", MAGIC, 'A' + (s_on ? ACK_HOOK : 0) + (s_canJoin ? ACK_CANJOIN : 0));
+        char m[20];
+        snprintf(m, sizeof(m), "%s%c%s", MAGIC, 'A' + (s_on ? ACK_HOOK : 0) + (s_canJoin ? ACK_CANJOIN : 0) + (s_warpOk ? ACK_WARP : 0), BUILD);
         UiSendSimple(MMO_PKT_EVENT_RESP, id, ACK_BTYPE, m);
     }
     Lock l(s_mutex);
@@ -209,13 +239,20 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
     } else if (p.type == MMO_PKT_EVENT_RESP) {
         if (p.btype == ACK_BTYPE) {
             u8 f = (u8)(p.msg[MAGIC_LEN] - 'A');
-            if (s_logic.HostState() == Logic::H_WAIT && id == s_logic.Partner() && f < 4) {
+            if (s_logic.HostState() == Logic::H_WAIT && id == s_logic.Partner() && f < 8) {
                 if (!s_ackAt || f != s_ack)
-                    Log::Write("koop: J%u hat die Frage (Haken %d, frei %d)", (unsigned)id, f & ACK_HOOK ? 1 : 0, f & ACK_CANJOIN ? 1 : 0);
+                {
+                    Proto::CopyText(s_otherBuild, sizeof(s_otherBuild), p.msg + MAGIC_LEN + 1);
+                    Log::Write("koop: J%u hat die Frage (Haken %d, frei %d, Teleport %d, Bau '%s')", (unsigned)id, f & ACK_HOOK ? 1 : 0,
+                               f & ACK_CANJOIN ? 1 : 0, f & ACK_WARP ? 1 : 0, s_otherBuild);
+                }
                 s_ack = f; s_ackAt = now;
             }
         } else if (p.btype == 1) {
             if (s_logic.OnYes(id, now)) Log::Write("koop: J%u sagt ja", (unsigned)id);
+        } else if (p.btype == STEP_BTYPE) {
+            s_step = p.msg[MAGIC_LEN];
+            Log::Write("koop: J%u meldet: %s", (unsigned)id, StepText(s_step));
         } else if (p.btype == HERE_BTYPE) {
             if (s_logic.OnHere(id)) { Toast("%s ist da!", name); Log::Write("koop: J%u ist da", (unsigned)id); }
         } else if (s_logic.OnNo(id)) Log::Write("koop: J%u sagt noch nicht", (unsigned)id);
@@ -253,7 +290,8 @@ bool Draw(const Screen &top, u64 now) {
     char a[64] = "", b[64] = "";
     Color edge(244, 213, 141);
     Out o = { SEND_NONE, 0 };
-    u8 hereTo = 0;
+    u8 hereTo = 0, stepTo = 0;
+    char step = 0;
     {
         Lock l(s_mutex);
         if (s_logic.HostState() == Logic::H_WAIT || s_logic.HostState() == Logic::H_COMING) {
@@ -265,10 +303,11 @@ bool Draw(const Screen &top, u64 now) {
             }
             u64 ref = s_ackAt ? s_ackAt : s_waitFrom;
             const char *f = "Warte auf %s ...";
-            if (s_logic.HostState() == Logic::H_COMING) f = "%s kommt zu dir ...";
+            if (s_logic.HostState() == Logic::H_COMING) f = s_step == STEP_READY ? "%s muss kurz stillstehen" : s_step == STEP_STILL || s_step == STEP_LOST ? "%s: Teleport hat nicht geklappt" : "%s kommt zu dir ...";
             else if (now > ref && now - ref > 5000) f = "%s antwortet nicht (Bau-Nummer gleich?)";
             else if (s_ackAt && !(s_ack & ACK_CANJOIN)) f = "%s kann gerade nicht (Kampf/Laden)";
             else if (s_logic.SaidNo()) f = "%s kommt noch nicht";
+            else if (s_ackAt && strcmp(s_otherBuild, BUILD) != 0) f = "%s hat einen anderen Bau!";
             snprintf(a, sizeof(a), f, s_partnerName);
             snprintf(b, sizeof(b), "B halten: allein kaempfen");
         } else {
@@ -287,9 +326,11 @@ bool Draw(const Screen &top, u64 now) {
                         if (warp) {
                             s_target = s_hostSpot; s_tripHost = o.to; s_tripHome = false;
                             s_trip = T_READY; s_tripAt = now;
+                            step = STEP_READY; stepTo = o.to;
                         } else {                                  // Host auf dem Wasser oder andere Spielversion
                             s_logic.Arrived(now);
-                            hereTo = o.to;
+                            hereTo = stepTo = o.to;
+                            step = s_warpOk ? STEP_NOSPOT : STEP_NOWARP;
                             Toast("Dabei, aber hier geht kein Teleport", "");
                         }
                     }
@@ -317,6 +358,7 @@ bool Draw(const Screen &top, u64 now) {
         }
     }
     Post(o);
+    if (step) { Tell(stepTo, step); Log::Write("koop: START gedrueckt: %s", StepText(step)); }
     if (hereTo) UiSendSimple(MMO_PKT_EVENT_RESP, hereTo, HERE_BTYPE, MAGIC);
     if (!a[0]) return false;
     Panel(top, a, b, edge);

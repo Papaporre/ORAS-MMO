@@ -116,7 +116,7 @@ jobs:
           export PATH="${DEVKITARM}/bin:${DEVKITPRO}/tools/bin:${PATH}"
           build() {
             test ! -f "$1/3ds_plugin/Includes/ServerConfig.local.hpp"
-            make -C "$1/3ds_plugin" EXTRA_CXXFLAGS="-Wall -Wextra -Wno-unused-parameter" > "$1.log" 2>&1 || { tail -n 60 "$1.log"; return 1; }
+            make -C "$1/3ds_plugin" EXTRA_CXXFLAGS="-Wall -Wextra -Wno-unused-parameter -DKOOP_BUILD=${GITHUB_SHA::7}" > "$1.log" 2>&1 || { tail -n 60 "$1.log"; return 1; }
             test -f "$1/3ds_plugin/3ds_plugin.3gx"
           }
           build pr

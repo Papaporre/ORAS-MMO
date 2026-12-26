@@ -16,6 +16,8 @@ static const u32 kMaxBytes = 64 * 1024;
 
 void Init() {
     Lock l(s_mutex);
+    // Koop: das Log der vorigen Sitzung behalten (nach einem Absturz startet man das Spiel sofort neu)
+    if (File::Exists("mmo_log.txt")) { File::Remove("mmo_log_alt.txt"); File::Rename("mmo_log.txt", "mmo_log_alt.txt"); }
     if (File::Open(s_file, "mmo_log.txt", File::RWC | File::TRUNCATE) == 0) s_ok = true;
     s_written = 0;
 }
