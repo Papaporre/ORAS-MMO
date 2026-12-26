@@ -138,3 +138,28 @@ jobs:
           name: OrasMmo-3gx-test-only
           path: out/OrasMmo.3gx
           retention-days: 7
+
+  # Finn's fork: put the tested build where the ORAS Koop launcher picks it up. Only this job may write, only for "koop",
+  # and it runs no code from the build: it just copies the file made above into the branch "builds" (one commit).
+  publish:
+    name: publish
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/koop'
+    needs: [checks, server-tests, plugin]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Publish to the branch "builds"
+        run: |
+          mkdir out && gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n OrasMmo-3gx-test-only -D out
+          cd out && test -f OrasMmo.3gx
+          SHA=$(sha256sum OrasMmo.3gx | cut -d' ' -f1)
+          printf '{"sha256":"%s","commit":"%s","built":"%s"}\n' "$SHA" "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > version.json
+          printf '# Koop builds\n\nMade automatically from the branch `koop`. Used by the ORAS Koop launcher.\nBased on ORAS MMO by SamuTecYT (MIT).\n' > README.md
+          git init -q -b builds && git add OrasMmo.3gx version.json README.md
+          git -c user.name="github-actions" -c user.email="actions@github.com" commit -qm "Build ${GITHUB_SHA::7}"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" builds
