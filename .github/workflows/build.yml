@@ -110,8 +110,8 @@ jobs:
             # Only look at it (nothing is installed): hash, package info, install scripts and file list
             for f in libctrpf-*.zst; do
               echo "LOOK $(sha256sum "$f")"
-              mkdir -p /tmp/look && tar --zstd -xf "$f" -C /tmp/look 2>/dev/null || { zstd -dqc "$f" | tar -xf - -C /tmp/look; }
-              (cd /tmp/look && grep -v '^#' .PKGINFO | sed 's/^/LOOK /'; [ -f .INSTALL ] && sed 's/^/LOOK INSTALL /' .INSTALL; find . -type f ! -name '*.hpp' ! -name '*.h' | sed 's/^/LOOK FILE /')
+              dkp-pacman -Qip "$f" | sed 's/^/LOOK /'
+              dkp-pacman -Qlp "$f" | grep -v '/$' | sed 's/^/LOOK FILE /'
             done
             exit 1; }
           dkp-pacman --config /tmp/ctrpf.conf -U --noconfirm libctrpf-0.8.0.r1444-1-any.pkg.tar.zst 3gxtool-1.3-1-x86_64.pkg.tar.zst
