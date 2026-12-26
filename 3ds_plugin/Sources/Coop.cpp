@@ -16,6 +16,9 @@ namespace Coop {
 static const u32  FN_BATTLE_UPDATE = 0x003DAF30;   // EventBattleCall::Update(this, GameSystem*)
 static const u8   COOP_BTYPE = 3;                  // EVENT_*: 1 Kampf / 2 Tausch / 3 Koop-Trainerkampf
 static const char MAGIC[] = "KOOP1";
+static const size_t MAGIC_LEN = 5;                 // danach darf ein Zeichen mit dem eigenen Zustand folgen
+static const u8   ACK_BTYPE = 4;                   // EVENT_RESP: "Frage ist angekommen" + Zustand
+enum { ACK_HOOK = 1, ACK_CANJOIN = 2 };
 
 static Mutex s_mutex;
 static Logic s_logic;
@@ -25,6 +28,8 @@ static volatile bool s_canJoin = false;
 static char  s_partnerName[16] = "", s_fromName[16] = "";
 static char  s_toast[48] = "";
 static u64   s_toastAt = 0;
+static u64   s_waitFrom = 0, s_ackAt = 0;         // Host: wartet seit / letzte Bestaetigung des Partners
+static u8    s_ack = 0;
 
 static void Toast(const char *fmt, const char *name) {
     char t[64];
@@ -68,6 +73,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
             Lock l(s_mutex);
             begin = s_logic.HostState() == Logic::H_IDLE;
             hold = s_logic.Hold(partner, osGetTime(), o);
+            if (hold && begin) { s_waitFrom = osGetTime(); s_ackAt = 0; s_ack = 0; }
             if (hold) App::AsciiFold(name, s_partnerName, sizeof(s_partnerName));
         }
         if (hold && begin) Log::Write("koop: Trainerkampf haelt an, frage J%u", (unsigned)partner);
@@ -79,7 +85,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 1");
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 1b");
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     for (int i = 0; i < 4; i++) {
@@ -95,9 +101,14 @@ bool Install() {
 
 bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
     if (p.type != MMO_PKT_EVENT_REQ && p.type != MMO_PKT_EVENT_RESP && p.type != MMO_PKT_EVENT_END) return false;
-    if (memcmp(p.msg, MAGIC, sizeof(MAGIC)) != 0) return false;
+    if (memcmp(p.msg, MAGIC, MAGIC_LEN) != 0) return false;
     if (p.anim != App::MyId()) return true;                // Koop-Paket, aber nicht fuer mich
     u8 id = p.player_id;
+    if (p.type == MMO_PKT_EVENT_REQ) {                     // dem Host sofort sagen, dass die Frage ankam
+        char m[8];
+        snprintf(m, sizeof(m), "%s%c", MAGIC, 'A' + (s_on ? ACK_HOOK : 0) + (s_canJoin ? ACK_CANJOIN : 0));
+        UiSendSimple(MMO_PKT_EVENT_RESP, id, ACK_BTYPE, m);
+    }
     Lock l(s_mutex);
     if (p.type == MMO_PKT_EVENT_REQ) {
         bool both = s_logic.HostState() == Logic::H_WAIT;
@@ -107,7 +118,14 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
             Log::Write("koop: Anfrage von J%u%s", (unsigned)id, both ? " (gleichzeitig)" : "");
         }
     } else if (p.type == MMO_PKT_EVENT_RESP) {
-        if (p.btype == 1) {
+        if (p.btype == ACK_BTYPE) {
+            u8 f = (u8)(p.msg[MAGIC_LEN] - 'A');
+            if (s_logic.HostState() == Logic::H_WAIT && id == s_logic.Partner() && f < 4) {
+                if (!s_ackAt || f != s_ack)
+                    Log::Write("koop: J%u hat die Frage (Haken %d, frei %d)", (unsigned)id, f & ACK_HOOK ? 1 : 0, f & ACK_CANJOIN ? 1 : 0);
+                s_ack = f; s_ackAt = now;
+            }
+        } else if (p.btype == 1) {
             if (s_logic.OnYes(id)) { Toast("%s ist dabei!", name); Log::Write("koop: J%u sagt ja", (unsigned)id); }
         } else if (s_logic.OnNo(id)) Log::Write("koop: J%u sagt noch nicht", (unsigned)id);
     } else if (s_logic.OnEnd(id)) {
@@ -133,7 +151,6 @@ static void Panel(const Screen &s, const char *a, const char *b, const Color &ed
 }
 
 bool Draw(const Screen &top, u64 now) {
-    if (!s_on) return false;
     static u32 prev = 0;
     static u64 bSince = 0;
     u32 down = Controller::GetKeysDown(), pressed = down & ~prev;
@@ -151,11 +168,19 @@ bool Draw(const Screen &top, u64 now) {
                 bSince = 0;
                 if (s_logic.GiveUp(o)) Log::Write("koop: Host kaempft allein");
             }
-            snprintf(a, sizeof(a), s_logic.SaidNo() ? "%s kommt noch nicht" : "Warte auf %s ...", s_partnerName);
+            u64 ref = s_ackAt ? s_ackAt : s_waitFrom;
+            const char *f = "Warte auf %s ...";
+            if (now > ref && now - ref > 5000) f = "%s antwortet nicht (Bau-Nummer gleich?)";
+            else if (s_ackAt && !(s_ack & ACK_CANJOIN)) f = "%s kann gerade nicht (Kampf/Laden)";
+            else if (s_logic.SaidNo()) f = "%s kommt noch nicht";
+            snprintf(a, sizeof(a), f, s_partnerName);
             snprintf(b, sizeof(b), "B halten: allein kaempfen");
         } else {
             bSince = 0;
-            if (s_logic.GuestState() != Logic::G_NONE && s_canJoin) {
+            static Logic::Guest shown = Logic::G_NONE;
+            Logic::Guest g = s_canJoin ? s_logic.GuestState() : Logic::G_NONE;
+            if (g != shown) { shown = g; if (g == Logic::G_ASKED) Log::Write("koop: Frage wird angezeigt"); }
+            if (g != Logic::G_NONE) {
                 bool later = s_logic.GuestState() == Logic::G_LATER;
                 if (pressed & Key::Start) {
                     if (s_logic.Answer(true, o)) Toast("Du bist dabei!", "");
