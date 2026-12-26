@@ -5,6 +5,7 @@
 #include "GameMaps.hpp"
 #include "Perf.hpp"
 #include "Overlay.hpp"
+#include "Coop.hpp"
 #include "App.hpp"
 #include "Config.hpp"
 #include "GameState.hpp"
@@ -1526,6 +1527,7 @@ bool OnFrame(const Screen &screen) {
     s_busy = true;
     if (s_hold) { s_busy = false; return false; }
     bool r = OnFrameImpl(screen);
+    if (screen.IsTop && Coop::Draw(screen, osGetTime())) r = true;
     s_busy = false;
     return r;
 }

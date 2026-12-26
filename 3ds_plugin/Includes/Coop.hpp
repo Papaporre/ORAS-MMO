@@ -1,0 +1,19 @@
+/*
+ * Coop.hpp - Koop-Trainerkaempfe (Schritt 1: anhalten und fragen). Ablauf in CoopLogic.hpp.
+ * Haengt sich an EventBattleCall::Update (0x3DAF30). In dessen Zustand 0 hat der Kampf noch nichts geladen;
+ * dort heisst Rueckgabe 0 "naechstes Bild wieder", genau wie es das Spiel selbst macht.
+ */
+#pragma once
+#include <CTRPluginFramework.hpp>
+#include "Protocol.hpp"
+
+namespace Coop {
+
+bool Install();                                           // nach GameHook::Install()
+bool OnPacket(const PlayerPacket &p, const char *name, u64 now);   // true = war ein Koop-Paket
+void OnLeave(u8 id);
+void OnSessionLost();
+void Tick(u64 now, bool canJoin);                         // Netz-Thread
+bool Draw(const CTRPluginFramework::Screen &top, u64 now); // oberer Bildschirm; liest auch die Tasten
+
+} // namespace Coop

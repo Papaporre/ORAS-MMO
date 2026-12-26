@@ -9,6 +9,7 @@
  * Memoria del juego: solo lectura, SALVO lo decidido por el proyecto: SkinTex, GameHook, ocultar la cabecita, GameLang y DepthProbe (que solo lee).
  */
 #include "GameHook.hpp"
+#include "Coop.hpp"
 #include "DepthProbe.hpp"
 #include "GameLang.hpp"
 #include "GameText.hpp"
@@ -99,6 +100,7 @@ static void HandlePacket(const PlayerPacket &p, u64 now) {
     char name[16];
     MMO::g_players.OnPacket(p, now);
     MMO::g_players.GetName(id, name, sizeof(name));
+    if (Coop::OnPacket(p, name, now)) return;          // Koop-Trainerkampf
     char line[64];
     switch (p.type) {
         case MMO_PKT_CHAT: {
@@ -155,6 +157,7 @@ static void HandlePacket(const PlayerPacket &p, u64 now) {
             break;
         case MMO_PKT_LEAVE: {
             MMO::g_players.OnLeave(id);
+            Coop::OnLeave(id);
             App::Invite inv = App::GetInvite();
             if (inv.pending && inv.from == id) App::ClearInvite();
             App::Outgoing og = App::GetOutgoing();
@@ -196,6 +199,7 @@ static void FillCommon(PlayerPacket &p, u8 type) {
 static void OnSessionLost() {
     App::SetConnection(false, 0);
     MMO::g_players.Clear();
+    Coop::OnSessionLost();
     App::ClearInvite();
     App::ClearOutgoing();
 }
@@ -221,6 +225,7 @@ static void NetworkThread(void *) {
         u64 now = osGetTime();
         Game::Update(now);
         Game::LocalState st = Game::Snapshot();
+        Coop::Tick(now, st.valid && !st.inBattle);
 
         if (st.valid && !App::GenderKnown() && now >= nextGender) {
             nextGender = now + 500;
@@ -517,6 +522,7 @@ int main(void) {
     // Fase 2: el gancho se instala UNA vez al arrancar (KB §12.8). v16.1: siempre (si la build del juego no es la
     // estudiada, Install() lo detecta y no engancha nada)
     GameHook::Install();
+    Coop::Install();                       // Koop: Trainerkaempfe anhalten und den Partner fragen
     DepthProbe::Install();                 // v17: profundidad de la escena (tejados delante de los acompañantes)
     Overlay::Init();
     Follower3D::Reserve();                 // v16.3: su espacio fijo, ahora que la memoria está entera (256 KB seguidos)
