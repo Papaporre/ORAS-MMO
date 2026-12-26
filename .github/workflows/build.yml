@@ -130,6 +130,7 @@ jobs:
             exit 1
           fi
           mkdir -p out && cp pr/3ds_plugin/3ds_plugin.3gx out/OrasMmo.3gx
+          grep -qa "KOOP1" out/OrasMmo.3gx && echo "Koop marker found"   # the launcher looks for this text
 
       # Built from the pull request's code: only for testing in a test Azahar AFTER reviewing the code. Never release it.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

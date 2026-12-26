@@ -79,7 +79,8 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    if (!GameHook::Active()) return false;                 // andere Spielversion: nichts anfassen
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 1");
+    if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     for (int i = 0; i < 4; i++) {
         u32 v = 0;
