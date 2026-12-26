@@ -1,5 +1,5 @@
 /*
- * Coop.hpp - Koop-Trainerkaempfe (Schritt 1: anhalten und fragen). Ablauf in CoopLogic.hpp.
+ * Coop.hpp - Koop-Trainerkaempfe (anhalten, fragen, zum Host holen). Ablauf in CoopLogic.hpp.
  * Haengt sich an EventBattleCall::Update (0x3DAF30). In dessen Zustand 0 hat der Kampf noch nichts geladen;
  * dort heisst Rueckgabe 0 "naechstes Bild wieder", genau wie es das Spiel selbst macht.
  */
@@ -14,6 +14,10 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now);   // true = war
 void OnLeave(u8 id);
 void OnSessionLost();
 void Tick(u64 now, bool canJoin);                         // Netz-Thread
+// Spiel-Thread, einmal je Bild vor GameSystem_Update. true = gleich wird die Karte gewechselt: erst eigene Modelle weg,
+// dann Warp(gs). free = Spieler laeuft frei herum und kein Ereignis ist aktiv.
+bool GameFrame(bool free, u16 zone, u64 now);
+void Warp(u32 gs);
 bool Draw(const CTRPluginFramework::Screen &top, u64 now); // oberer Bildschirm; liest auch die Tasten
 
 } // namespace Coop

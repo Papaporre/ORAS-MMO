@@ -500,6 +500,19 @@ static void QueueSimple(u8 type, u8 anim, u8 btype, const char *msg = nullptr) {
     App::QueuePacket(p);
 }
 
+// Koop: Anfrage/Antwort mit Ort und Position
+void UiSendAt(u8 type, u8 anim, u8 btype, const char *msg, u16 zone, float x, float y, float z, u8 facing) {
+    PlayerPacket p;
+    FillCommon(p, type);
+    p.anim = anim;
+    p.btype = btype;
+    p.map_id = Proto::MakeMapId(0, zone);
+    p.x = x; p.y = y; p.z = z;
+    p.facing = facing;
+    Proto::CopyText(p.msg, sizeof(p.msg), msg);
+    App::QueuePacket(p);
+}
+
 // Para el menú propio (Ui.cpp)
 void UiSendSimple(u8 type, u8 anim, u8 btype, const char *msg) { QueueSimple(type, anim, btype, msg); }
 

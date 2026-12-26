@@ -1,4 +1,5 @@
 #include "GameHook.hpp"
+#include "Coop.hpp"
 #include "GameState.hpp"
 #include "Log.hpp"
 #include "SkinTex.hpp"
@@ -310,6 +311,14 @@ static void OnFrame(u32 gs) {
 
 static u32 GsUpdateHook(u32 gs) {
     OnFrame(gs);
+    {
+        Frame c;
+        bool ok = ReadFrame(gs, c);
+        if (Coop::GameFrame(ok && c.free && !c.evVt, ok && c.field ? c.zone : 0xFFFF, osGetTime())) {
+            DespawnAll(c, true);
+            Coop::Warp(gs);
+        }
+    }
     u32 r = HookContext::GetCurrent().OriginalFunction<u32>(gs);
     // si en este mismo cuadro empezó un evento (combate, puerta, script), fuera los modelos YA (KB §8.5)
     Frame f;
