@@ -7,13 +7,13 @@
 
 namespace GameText {
 
-static const u32 FILE_LOCATIONS = 90, FILE_SPECIES = 98;
+static const u32 FILE_LOCATIONS = 90, FILE_SPECIES = 98, FILE_MOVES = 14;
 
 // Una lista de textos: todas las cadenas UTF-8 seguidas en 'buf' y el principio de cada una en 'off'
 struct List { char *buf; u32 *off; int n; };
 // Los idiomas ya cargados no se liberan nunca (otro hilo puede estar usando sus cadenas). Desde la v17.0 r2 se cargan
 // los 8 al arrancar (Preload, ~150 KB): antes se cargaban al elegirlos y en japonés/coreano se veían "?" unos segundos.
-struct Set { bool ok; List species, locs; };
+struct Set { bool ok; List species, locs; bool movesOk, movesTried; List moves; };
 static Set s_sets[9];                       // por índice de textos del juego (1..8)
 static volatile int s_cur = 0, s_en = 0;    // índices listos para usar (0 = ninguno)
 static u32 s_bytes = 0;                     // memoria de todos los textos cargados (para el registro)
@@ -100,6 +100,23 @@ static bool LoadSet(Hero::ByteSource &fs, int gi) {
     return true;
 }
 
+// Koop: Namen der Attacken, nur fuer die Sprache, die man sieht (rund 10 KB)
+static void LoadMoves(Hero::ByteSource &fs, int gi) {
+    if (gi < 1 || gi > 8 || s_sets[gi].movesTried) return;
+    Set &S = s_sets[gi];
+    S.movesTried = true;
+    char path[16];
+    snprintf(path, sizeof(path), "/a/0/7/%d", gi);
+    u64 off = 0, size = 0;
+    List l = { nullptr, nullptr, 0 };
+    if (!fs.Find(path, off, size) || !LoadFile(fs, off, size, FILE_MOVES, l)) { Log::Write("koop: Attackennamen %d nicht lesbar", gi); return; }
+    if (l.n < 600 || l.n > 700) { Log::Write("koop: Datei %lu hat %d Zeilen, keine Attacken", (unsigned long)FILE_MOVES, l.n); return; }
+    S.moves = l;
+    __sync_synchronize();
+    S.movesOk = true;
+    Log::Write("koop: %d Attackennamen (1 = %s)", l.n, l.buf + l.off[1]);
+}
+
 void Preload(Hero::ByteSource &fs) {
     u64 t0 = osGetTime();
     int n = 0;
@@ -107,6 +124,7 @@ void Preload(Hero::ByteSource &fs) {
     if (s_sets[3].ok) s_en = 3;
     int cur = Lang::GameIndex(Lang::Ui());
     if (cur >= 1 && cur <= 8 && s_sets[cur].ok) s_cur = cur;
+    LoadMoves(fs, s_cur ? s_cur : 3);
     Log::Write("textos del juego: %d idiomas cargados, %lu KB, %lu ms", n, (unsigned long)(s_bytes / 1024), (unsigned long)(osGetTime() - t0));
 }
 
@@ -117,6 +135,7 @@ void Serve(Hero::ByteSource &fs) {
     int gi = Lang::GameIndex(ui);
     u64 now = osGetTime();
     if (gi != wanted) { wanted = gi; since = now; }
+    if (now - since > 1000) LoadMoves(fs, gi);
     if (gi == s_cur) return;
     if (gi >= 1 && gi <= 8 && s_sets[gi].ok) { s_cur = gi; return; }   // ya cargado (al arrancar se cargan todos)
     if (now - since < 1000) return;                         // ~1 s estable antes de cargar
@@ -141,6 +160,12 @@ static int Pick() {
     return (gi >= 1 && gi <= 8 && s_sets[gi].ok) ? gi : s_cur;
 }
 const char *Species(u16 id) { return Get(Pick(), true, id); }
+const char *Move(u16 id) {
+    int gi = Pick();
+    if (gi < 1 || gi > 8 || !s_sets[gi].movesOk || id >= s_sets[gi].moves.n) return nullptr;
+    const char *s = s_sets[gi].moves.buf + s_sets[gi].moves.off[id];
+    return *s ? s : nullptr;
+}
 const char *Location(u16 id) { return Get(Pick(), false, id); }
 const char *SpeciesOf(int gi, u16 id) { return Get(gi, true, id); }
 const char *LocationOf(int gi, u16 id) { return Get(gi, false, id); }

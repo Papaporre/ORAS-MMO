@@ -1,5 +1,8 @@
 #include "Coop.hpp"
 #include "CoopLogic.hpp"
+#include "CoopWire.hpp"
+#include "CoopFight.hpp"
+#include "GameText.hpp"
 #include "App.hpp"
 #include "GameHook.hpp"
 #include "GameAddr.hpp"
@@ -15,6 +18,7 @@ using namespace CTRPluginFramework;
 
 void UiSendSimple(u8 type, u8 anim, u8 btype, const char *msg);   // main.cpp
 void UiSendAt(u8 type, u8 anim, u8 btype, const char *msg, u16 zone, float x, float y, float z, u8 facing);
+void UiSendRaw(u8 type, u8 anim, u8 btype, const void *spot16, const char msg20[20]);
 
 namespace Coop {
 
@@ -30,6 +34,7 @@ static const char BUILD[] = KOOP_STR(KOOP_BUILD);  // dieselbe Nummer wie im Lau
 static const size_t MAGIC_LEN = 5;                 // danach darf ein Zeichen mit dem eigenen Zustand folgen
 static const u8   ACK_BTYPE = 4;                   // EVENT_RESP: "Frage ist angekommen" + Zustand
 static const u8   HERE_BTYPE = 5;                  // EVENT_RESP: "ich bin bei dir"
+static const u8   BLOB_BTYPE = 7;                  // EVENT_RESP: Teil einer groesseren Nachricht (CoopWire.hpp)
 static const u8   STEP_BTYPE = 6;                  // EVENT_RESP: Stand des Teleports (ein Buchstabe), fuer Anzeige und Log des Hosts
 enum Step : char { STEP_READY = 'r', STEP_GOING = 'g', STEP_STILL = 't', STEP_LOST = 'x', STEP_NOSPOT = 'n', STEP_NOWARP = 'v' };
 enum { ACK_HOOK = 1, ACK_CANJOIN = 2, ACK_WARP = 4 };
@@ -65,6 +70,65 @@ static volatile bool s_hide = false;
 static bool  s_eyeOn = false;
 static u8    s_tripHost = 0;
 
+// ---- Doppelkampf
+static void Toast(const char *fmt, const char *name, const char *second = "");
+static Sender   s_out;                             // wartet auf den Netz-Thread
+static Receiver s_in;
+static u8       s_blobTo = 0, s_inFrom = 0;
+static Team     s_team;                            // Host: Team des Mitspielers
+static bool     s_haveTeam = false, s_joined = false;
+static u64      s_teamWait = 0;
+static volatile bool s_giveTeam = false;           // Gast: Team beim naechsten Bild einlesen und schicken
+static bool     s_fightOk = false;
+static Picker   s_pick;                            // Gast: Auswahlfenster
+static bool     s_guestFight = false;              // Gast: Kampf laeuft beim Host
+static u64      s_pickUntil = 0, s_guestSince = 0;
+static u32      s_fightEv = 0;
+static u32      s_doneEv = 0;                      // dieser Kampf ist schon vorbereitet
+static volatile bool s_lockKeys = false;
+
+bool SendBlob(u8 kind, const void *data) {
+    Lock l(s_mutex);
+    if (!s_blobTo) return false;
+    return s_out.Put(kind, data);
+}
+bool FighterHere() {
+    char n[16];
+    return s_blobTo && App::IsConnected() && MMO::g_players.GetName(s_blobTo, n, sizeof(n));
+}
+static void PumpBlobs() {                          // Netz-Thread, je Durchlauf wenige Pakete (die Warteschlange fasst 16)
+    for (int i = 0; i < 5; i++) {
+        u8 f[FRAG], to;
+        {
+            Lock l(s_mutex);
+            if (!s_blobTo || !s_out.Next(f)) return;
+            to = s_blobTo;
+        }
+        char m[20];
+        memcpy(m, MAGIC, MAGIC_LEN);
+        memcpy(m + MAGIC_LEN, f + 16, FRAG - 16);
+        UiSendRaw(MMO_PKT_EVENT_RESP, to, BLOB_BTYPE, f, m);
+    }
+}
+static void OnBlob(u8 id, u8 kind, const u8 *d, u64 now) {   // mit Lock
+    if (kind == B_TEAM) {
+        memcpy(&s_team, d, sizeof(s_team));
+        s_haveTeam = s_team.count >= 1 && s_team.count <= TEAM_MAX && id == s_logic.Partner();
+        Log::Write("koop: Team von J%u: %u Pokemon", (unsigned)id, (unsigned)s_team.count);
+    } else if (kind == B_ASK) {
+        Ask a;
+        memcpy(&a, d, sizeof(a));
+        s_blobTo = id;
+        s_guestFight = true; s_guestSince = now;
+        s_pick.Start(a);
+        s_pickUntil = now + a.seconds * 1000u;
+        Log::Write("koop: du bist dran (#%u, Pokemon %u)", (unsigned)a.id, (unsigned)a.species);
+    } else if (kind == B_OVER) {
+        s_pick.Stop();
+        if (((const Over *)d)->id == 0) { if (s_guestFight) Toast("Der Kampf ist vorbei", "", "L lange halten: zurueck"); s_guestFight = false; }
+    }
+}
+
 static Spot Here() {
     Game::LocalState st = Game::Snapshot();
     Spot s = { st.valid, st.zone, st.x, st.y, st.z, (u8)(st.facing8 & 7) };
@@ -72,7 +136,7 @@ static Spot Here() {
 }
 static bool OnFoot(const Game::LocalState &st) { return st.ride == 0 && st.moveState <= MOVE_RUN; }
 
-static void Toast(const char *fmt, const char *name, const char *second = "") {
+static void Toast(const char *fmt, const char *name, const char *second) {
     snprintf(s_toast2, sizeof(s_toast2), "%s", second);
     char t[64];
     snprintf(t, sizeof(t), fmt, name);
@@ -126,6 +190,27 @@ static void Arrive(u64 now, u8 &tell) {
     else { s_home.ok = false; s_hide = false; Toast("Wieder zurueck", ""); }
     Log::Write("koop: Teleport angekommen (%lu ms)", (unsigned long)(now - s_tripAt));
     EndTrip();
+}
+
+// Eingabe des Spiels aus- und einschalten, solange der Gast waehlt: derselbe Schalter, den das Spiel selbst benutzt
+// (GameSystem+0xC: 0 aus, 1 an, 2 nichts zu tun; +0xD = zuletzt gesetzt).
+static void KeyLock(u32 gs) {
+    static bool locked = false;
+    volatile u8 *g = (volatile u8 *)gs;
+    if (s_lockKeys) { if (g[0xD] != 0 || g[0xC] == 1) g[0xC] = 0; locked = true; }
+    else if (locked) { g[0xC] = 1; locked = false; }
+}
+
+void FightFrame(u32 gs) {
+    KeyLock(gs);
+    CoopFight::HookBattleModule();
+    if (!s_giveTeam) return;
+    s_giveTeam = false;
+    static Team t;                                          // gross: nicht auf den Stapel
+    if (!CoopFight::ReadTeam(gs, t)) { Log::Write("koop: eigenes Team nicht lesbar"); t.count = 0; }
+    t.female = App::LocalModelId() == MMO_MODEL_MAY;
+    bool ok = SendBlob(B_TEAM, &t);
+    Log::Write("koop: eigenes Team geschickt (%u Pokemon, %s)", (unsigned)t.count, ok ? "ok" : "FEHLER");
 }
 
 bool GameFrame(bool free, u16 zone, u64 now) {
@@ -186,7 +271,7 @@ static u32 IsTrainerHook(u32 mm) {
 }
 
 static u32 BattleUpdateHook(u32 ev, u32 gs) {
-    if (TrainerBattleNotStarted(ev)) {
+    if (ev != s_doneEv && TrainerBattleNotStarted(ev)) {
         char name[16] = "";
         u8 keep, tell = 0;
         {
@@ -203,19 +288,53 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
             Lock l(s_mutex);
             begin = s_logic.HostState() == Logic::H_IDLE;
             hold = s_logic.Hold(partner, osGetTime(), o);
-            if (hold && begin) { s_waitFrom = osGetTime(); s_ackAt = 0; s_ack = 0; s_step = 0; s_otherBuild[0] = 0; }
+            if (begin) { s_haveTeam = false; s_joined = false; s_teamWait = 0; }
+            if (hold && begin) { s_out.Clear(); s_in.Clear(); s_blobTo = partner; s_waitFrom = osGetTime(); s_ackAt = 0; s_ack = 0; s_step = 0; s_otherBuild[0] = 0; }
             if (hold) App::AsciiFold(name, s_partnerName, sizeof(s_partnerName));
         }
         if (hold && begin) Log::Write("koop: Trainerkampf haelt an, frage J%u", (unsigned)partner);
-        if (!hold) Log::Write("koop: Trainerkampf laeuft (Partner J%u)", (unsigned)partner);
         Post(o);
         if (hold) return 0;
+        bool with, wait;
+        {
+            Lock l(s_mutex);
+            u64 now = osGetTime();
+            if (s_joined && !s_haveTeam && !s_teamWait) s_teamWait = now;
+            wait = s_joined && !s_haveTeam && now - s_teamWait < 4000;      // Team ist noch unterwegs
+            with = s_joined && s_haveTeam;
+            if (wait) s_logic.Resume();
+        }
+        if (wait) return 0;
+        s_doneEv = ev;
+        CoopFight::Built b = CoopFight::UNCHANGED;
+        if (s_fightOk) {
+            static Team t;
+            { Lock l(s_mutex); t = s_team; }
+            char ascii[16];
+            App::AsciiFold(name, ascii, sizeof(ascii));
+            b = CoopFight::Build(ev, gs, with ? &t : nullptr, ascii);
+            if (b == CoopFight::UNCHANGED && with) b = CoopFight::Build(ev, gs, nullptr, ascii);
+        }
+        if (b == CoopFight::PARTNER) { s_fightEv = ev; CoopFight::Begin(ev); }
+        Log::Write("koop: Trainerkampf beginnt: %s", b == CoopFight::PARTNER ? "Doppelkampf mit Mitspieler" :
+                   b == CoopFight::DOUBLE ? "Doppelkampf allein" : "unveraendert");
     }
-    return HookContext::GetCurrent().OriginalFunction<u32>(ev, gs);
+    u32 state = s_fightEv == ev || s_doneEv == ev ? *(volatile u32 *)(ev + 0x18) : 0;
+    u32 r = HookContext::GetCurrent().OriginalFunction<u32>(ev, gs);
+    if (ev == s_doneEv && state) s_doneEv = 0;             // laeuft: dieselbe Adresse darf spaeter ein neuer Kampf sein
+    if (ev == s_fightEv && state == 4) {
+        // Die Auswahl "nur diese Plaetze" hat das Spiel jetzt uebernommen. Fuer die Auswertung muss sie weg: sonst gilt
+        // eine Niederlage mit gesunden Pokemon auf Platz 4-6 nicht als Niederlage.
+        *(volatile u32 *)(ev + 0x27C) &= ~1u;
+    } else if (ev == s_fightEv && state >= 5) {
+        s_fightEv = 0;
+        CoopFight::End();
+    }
+    return r;
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 2 (Teleport), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 3 (Doppelkampf), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
@@ -235,6 +354,7 @@ bool Install() {
         s_eyeOn = s_eyeHook.Enable() == HookResult::Success;
     }
     Log::Write("koop: Trainer-Blickfeld %s (0x%08lX)", s_eyeOn ? "ok" : "aus", (unsigned long)eye);
+    s_fightOk = s_on && CoopFight::Resolve();
     return s_on;
 }
 
@@ -272,13 +392,21 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
                 }
                 s_ack = f; s_ackAt = now;
             }
+        } else if (p.btype == BLOB_BTYPE) {
+            u8 f[FRAG];
+            memcpy(f, &p.map_id, 16);
+            memcpy(f + 16, p.msg + MAGIC_LEN, FRAG - 16);
+            if (id != s_inFrom) { s_in.Clear(); s_inFrom = id; }
+            u8 kind = s_in.Feed(f);
+            if (kind == B_CHOICE) { Choice c; memcpy(&c, s_in.Data(), sizeof(c)); if (id == s_blobTo) CoopFight::OnChoice(c); }
+            else if (kind) OnBlob(id, kind, s_in.Data(), now);
         } else if (p.btype == 1) {
             if (s_logic.OnYes(id, now)) Log::Write("koop: J%u sagt ja", (unsigned)id);
         } else if (p.btype == STEP_BTYPE) {
             s_step = p.msg[MAGIC_LEN];
             Log::Write("koop: J%u meldet: %s", (unsigned)id, StepText(s_step));
         } else if (p.btype == HERE_BTYPE) {
-            if (s_logic.OnHere(id)) { Toast("%s ist da!", name); Log::Write("koop: J%u ist da", (unsigned)id); }
+            if (s_logic.OnHere(id)) { s_joined = true; Toast("%s ist da!", name); Log::Write("koop: J%u ist da", (unsigned)id); }
         } else if (s_logic.OnNo(id)) Log::Write("koop: J%u sagt noch nicht", (unsigned)id);
     } else {
         bool trip = s_trip == T_READY && !s_tripHome && id == s_tripHost;      // noch nicht losgegangen: hier bleiben
@@ -288,9 +416,20 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
     return true;
 }
 
-void OnLeave(u8 id) { Lock l(s_mutex); s_logic.OnLeave(id); }
-void OnSessionLost() { Lock l(s_mutex); s_logic.OnLost(); }
-void Tick(u64 now, bool canJoin) { s_canJoin = canJoin; Lock l(s_mutex); s_logic.Tick(now); }
+static void GuestDone() { s_pick.Stop(); s_guestFight = false; }          // mit Lock
+void OnLeave(u8 id) { Lock l(s_mutex); s_logic.OnLeave(id); if (id == s_blobTo) { GuestDone(); s_out.Clear(); s_blobTo = 0; } }
+void OnSessionLost() { Lock l(s_mutex); s_logic.OnLost(); GuestDone(); s_out.Clear(); s_blobTo = 0; }
+void Tick(u64 now, bool canJoin) {
+    s_canJoin = canJoin;
+    {
+        Lock l(s_mutex);
+        s_logic.Tick(now);
+        if (s_pick.State() != Picker::P_OFF && now > s_pickUntil + 3000) s_pick.Stop();      // Host meldet sich nicht mehr
+        if (s_guestFight && now - s_guestSince > 180000) s_guestFight = false;
+        s_lockKeys = s_pick.State() != Picker::P_OFF;
+    }
+    PumpBlobs();
+}
 
 static int Width(const char *s) { return (int)OSD::GetTextWidth(true, s); }
 
@@ -304,12 +443,80 @@ static void Panel(const Screen &s, const char *a, const char *b, const Color &ed
     if (b[0]) s.DrawSysfont(b, (u32)(wb < w ? (400 - wb) / 2 : x + 4), (u32)(y + 23), Color(244, 213, 141));
 }
 
+static void Label(const Screen &s, const char *t, int x, int y, const Color &c) { s.DrawSysfont(t, (u32)x, (u32)y, c); }
+static void Bar(const Screen &s, int x, int y, int w, int pct) {
+    s.DrawRect((u32)x, (u32)y, (u32)w, 5, Color(30, 44, 58), true);
+    if (pct > 0) s.DrawRect((u32)x, (u32)y, (u32)(w * pct / 100 > 0 ? w * pct / 100 : 1), 5,
+                            pct > 50 ? Color(88, 208, 112) : pct > 20 ? Color(240, 192, 64) : Color(240, 80, 72), true);
+}
+static const char *MonName(u16 species) { const char *n = species ? GameText::Species(species) : nullptr; return n ? n : "-"; }
+
+// Fenster des Gastes: oben die vier Pokemon, unten die Attacken. Steuerkreuz + A, B = zurueck
+static void DrawPick(const Screen &s, const Picker &p, int left) {
+    const Ask &a = p.View();
+    const Color bg(8, 32, 52), line(244, 213, 141), dim(120, 136, 150), sel(255, 122, 89), box(20, 52, 78);
+    char t[64];
+    s.DrawRect(4, 60, 392, 176, bg, true);
+    s.DrawRect(4, 60, 392, 176, line, false);
+    snprintf(t, sizeof(t), "%s Lv.%u   KP %u/%u", MonName(a.species), (unsigned)a.level, (unsigned)a.hp, (unsigned)a.hpMax);
+    Label(s, t, 12, 63, Color::White);
+    snprintf(t, sizeof(t), "%d s", left);
+    Label(s, t, 388 - Width(t), 63, left <= 10 ? sel : line);
+    static const u8 order[3] = { POS_FOE1, POS_FOE2, POS_HOST };
+    bool aim = p.State() == Picker::P_TARGET;
+    for (int i = 0; i < 3; i++) {
+        int pos = order[i], x = 10 + i * 128;
+        bool on = aim && p.Target() == pos, can = !aim || (p.Mask(p.Move()) >> pos & 1);
+        s.DrawRect((u32)x, 84, 124, 34, on ? sel : box, true);
+        s.DrawRect((u32)x, 84, 124, 34, pos == POS_HOST ? Color(88, 208, 112) : line, false);
+        Label(s, MonName(a.mon[pos].species), x + 5, 86, can && a.mon[pos].hp ? Color::White : dim);
+        Bar(s, x + 5, 108, 114, a.mon[pos].hp);
+    }
+    for (int i = 0; i < MOVES; i++) {
+        int x = 10 + (i & 1) * 192, y = 124 + (i >> 1) * 42;
+        const AskMove &m = a.move[i];
+        bool on = p.Move() == i;
+        s.DrawRect((u32)x, (u32)y, 188, 38, on ? (aim ? Color(150, 80, 60) : sel) : box, true);
+        if (!m.id) continue;
+        const char *n = GameText::Move(m.id);
+        if (n) snprintf(t, sizeof(t), "%s", n); else snprintf(t, sizeof(t), "Attacke %u", (unsigned)m.id);
+        Label(s, t, x + 6, y + 2, p.Usable(i) ? Color::White : dim);
+        snprintf(t, sizeof(t), "AP %u/%u", (unsigned)m.pp, (unsigned)m.ppMax);
+        Label(s, t, x + 6, y + 19, p.Usable(i) ? line : dim);
+    }
+    Label(s, aim ? "Welches Ziel?   A: los   B: zurueck" : "Dein Zug!   Steuerkreuz + A", 12, 214, line);
+}
+
 bool Draw(const Screen &top, u64 now) {
     static u32 prev = 0;
     static u64 bSince = 0;
     static u64 lSince = 0;
     u32 down = Controller::GetKeysDown(), pressed = down & ~prev;
     prev = down;
+
+    static Picker view;                                     // gross: nicht auf den Stapel
+    bool pick;
+    int left = 0;
+    {
+        Choice c;
+        bool done = false;
+        Lock l(s_mutex);
+        pick = s_pick.State() != Picker::P_OFF;
+        static bool was = false;
+        if (pick && was) {                                  // erst ab dem zweiten Bild: kein gehaltener Knopf zaehlt
+            static const struct { u32 key; Picker::Pad pad; } kPad[] = { { Key::DPadUp, Picker::UP }, { Key::DPadDown, Picker::DOWN },
+                { Key::DPadLeft, Picker::LEFT }, { Key::DPadRight, Picker::RIGHT }, { Key::A, Picker::OK }, { Key::B, Picker::BACK } };
+            for (const auto &k : kPad) if ((pressed & k.key) && s_pick.Press(k.pad, c)) { done = true; break; }
+        }
+        was = pick;
+        if (done) {
+            if (s_blobTo) s_out.Put(B_CHOICE, &c);
+            Log::Write("koop: Auswahl geschickt: Attacke %u, Ziel %u", (unsigned)c.move + 1, (unsigned)c.target);
+        }
+        pick = s_pick.State() != Picker::P_OFF;
+        if (pick) { view = s_pick; left = s_pickUntil > now ? (int)((s_pickUntil - now) / 1000) : 0; }
+    }
+    if (pick) { DrawPick(top, view, left); return true; }
 
     char a[64] = "", b[64] = "";
     Color edge(244, 213, 141);
@@ -347,6 +554,7 @@ bool Draw(const Screen &top, u64 now) {
                 if (mounted) snprintf(b, sizeof(b), "Steig erst ab, dann START");
                 if ((pressed & Key::Start) && !mounted) {
                     if (s_logic.Answer(true, o)) {
+                        s_out.Clear(); s_blobTo = o.to; s_giveTeam = true;
                         if (warp) {
                             s_target = s_hostSpot; s_tripHost = o.to; s_tripHome = false;
                             s_trip = T_READY; s_tripAt = now;
@@ -376,6 +584,8 @@ bool Draw(const Screen &top, u64 now) {
                 } else snprintf(a, sizeof(a), "L halten: zurueck zu deinem Ort");
             } else lSince = 0;
         }
+        if (!a[0] && s_guestFight) snprintf(a, sizeof(a), "Doppelkampf laeuft, gleich bist du dran");
+        if (!a[0] && CoopFight::Choosing(left)) snprintf(a, sizeof(a), "%s waehlt eine Attacke ... %d s", s_partnerName, left);
         if (!a[0] && s_toast[0]) {
             if (now - s_toastAt < (s_toast2[0] ? 5000 : 3500)) { snprintf(a, sizeof(a), "%s", s_toast); snprintf(b, sizeof(b), "%s", s_toast2); }
             else s_toast[0] = 0;

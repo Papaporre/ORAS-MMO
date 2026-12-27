@@ -1,0 +1,58 @@
+// Test: g++ -std=gnu++11 -Wall -Wextra -I3ds_plugin/Includes tools/test_coop_wire.cpp -o /tmp/t && /tmp/t
+#include "CoopWire.hpp"
+#include <cstdio>
+#include <cstdlib>
+using namespace Coop;
+#define CHECK(x) do { if (!(x)) { printf("FEHLER Zeile %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+
+int main() {
+    CHECK(sizeof(Team) == 784 && sizeof(Ask) == 46 && sizeof(Choice) == 3);
+    CHECK(Crc32((const uint8_t *)"123456789", 9) == 0xCBF43926u);
+    static Sender s; static Receiver r;
+    uint8_t f[FRAG];
+    Team t; for (size_t i = 0; i < sizeof(t); i++) ((uint8_t *)&t)[i] = (uint8_t)(i * 7 + 3);
+    CHECK(s.Put(B_TEAM, &t));
+    CHECK(s.Pending() == 29);
+    CHECK(!s.Put(B_TEAM, &t));                                  // passt nicht mehr: nichts halb einreihen
+    CHECK(s.Pending() == 29);
+    Choice c = { 9, 2, 3 }; CHECK(s.Put(B_CHOICE, &c));
+    int got = 0;
+    while (s.Next(f)) {
+        uint8_t k = r.Feed(f);
+        if (k == B_TEAM) { CHECK(!memcmp(r.Data(), &t, sizeof(t))); got |= 1; }
+        if (k == B_CHOICE) { CHECK(!memcmp(r.Data(), &c, sizeof(c))); got |= 2; }
+    }
+    CHECK(got == 3);
+    // kaputtes Byte, fehlender Teil, Unsinn
+    s.Put(B_TEAM, &t); int n = 0; while (s.Next(f)) { if (n++ == 5) f[9] ^= 1; CHECK(r.Feed(f) == B_NONE); }
+    s.Put(B_TEAM, &t); n = 0; while (s.Next(f)) { if (n++ == 5) continue; CHECK(r.Feed(f) == B_NONE); }
+    s.Put(B_TEAM, &t); bool ok = false; while (s.Next(f)) ok = r.Feed(f) == B_TEAM; CHECK(ok);   // danach geht es wieder
+    for (int i = 0; i < 200000; i++) { for (int j = 0; j < FRAG; j++) f[j] = (uint8_t)rand(); r.Feed(f); }
+
+    // Auswahl
+    Ask a; memset(&a, 0, sizeof(a)); a.id = 7;
+    a.move[0] = AskMove{ 33, 10, 35, (uint8_t)(MOVE_OK | TargetMask(0)) };
+    a.move[1] = AskMove{ 45, 0, 40, 0 };                        // keine AP
+    a.move[2] = AskMove{ 57, 5, 15, MOVE_OK };                  // trifft mehrere: kein Ziel waehlbar
+    a.mon[POS_HOST].hp = 50; a.mon[POS_FOE1].hp = 100; a.mon[POS_GUEST].hp = 80; a.mon[POS_FOE2].hp = 100;
+    Picker p; p.Start(a);
+    CHECK(p.State() == Picker::P_MOVE && p.Move() == 0);
+    Choice o;
+    CHECK(!p.Press(Picker::RIGHT, o) && p.Move() == 1);
+    CHECK(!p.Press(Picker::OK, o) && p.State() == Picker::P_MOVE);   // nicht einsetzbar
+    CHECK(!p.Press(Picker::DOWN, o) && p.Move() == 1);               // Platz 4 ist leer
+    p.Press(Picker::LEFT, o); p.Press(Picker::DOWN, o); CHECK(p.Move() == 2);
+    CHECK(p.Press(Picker::OK, o) && o.id == 7 && o.move == 2 && o.target == NO_TARGET && p.State() == Picker::P_OFF);
+    p.Start(a); CHECK(p.Move() == 2); p.Press(Picker::UP, o);
+    CHECK(!p.Press(Picker::OK, o) && p.State() == Picker::P_TARGET && p.Target() == POS_FOE1);
+    p.Press(Picker::RIGHT, o); CHECK(p.Target() == POS_FOE2);
+    p.Press(Picker::RIGHT, o); CHECK(p.Target() == POS_HOST);
+    p.Press(Picker::RIGHT, o); CHECK(p.Target() == POS_FOE1);
+    p.Press(Picker::LEFT, o); CHECK(p.Target() == POS_HOST);
+    p.Press(Picker::BACK, o); CHECK(p.State() == Picker::P_MOVE);
+    p.Press(Picker::OK, o); p.Press(Picker::RIGHT, o); CHECK(p.Press(Picker::OK, o) && o.move == 0 && o.target == POS_FOE2);
+    a.mon[POS_FOE1].hp = 0; a.mon[POS_HOST].hp = 0; p.Start(a);      // nur noch ein Ziel: ohne Nachfrage
+    CHECK(p.Press(Picker::OK, o) && o.target == POS_FOE2);
+    a.move[0].flags &= (uint8_t)~MOVE_OK; p.Start(a); CHECK(p.Move() == 2);
+    puts("alles ok");
+}

@@ -312,6 +312,7 @@ static void OnFrame(u32 gs) {
 }
 
 static u32 GsUpdateHook(u32 gs) {
+    Coop::FightFrame(gs);
     OnFrame(gs);
     {
         Frame c;

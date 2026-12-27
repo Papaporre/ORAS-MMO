@@ -1,0 +1,182 @@
+/*
+ * CoopWire.hpp - Koop-Doppelkampf: was die beiden Spiele austauschen (reine Logik, ohne 3DS-Aufrufe)
+ *
+ * Ein Paket hat neben Kennung und Empfaenger 31 freie Bytes: 3 Kopf (Art, Teil, Teile) + 28 Inhalt. Groessere Nachrichten
+ * gehen in Teilen; die Verbindung ist TCP, die Reihenfolge stimmt also immer. Am Ende steht eine CRC32.
+ * Test auf dem PC: g++ -std=gnu++11 -I3ds_plugin/Includes tools/test_coop_wire.cpp
+ */
+#pragma once
+#include <cstdint>
+#include <cstring>
+
+namespace Coop {
+
+static const int TEAM_MAX = 3;                  // je Spieler kaempfen die ersten drei
+static const int POKE_SIZE = 0xE8 + 0x1C;       // gespeicherte Daten + errechnete Werte (KP, Level ...), wie im Spiel
+static const int MOVES = 4;
+enum Pos : uint8_t { POS_HOST = 0, POS_FOE1 = 1, POS_GUEST = 2, POS_FOE2 = 3 };   // Plaetze im Doppelkampf
+
+enum Blob : uint8_t { B_NONE = 0, B_TEAM, B_ASK, B_CHOICE, B_OVER, B_COUNT };
+
+#pragma pack(push, 1)
+struct Team {                                   // Gast -> Host, nach dem Ja
+    uint8_t count, female;
+    uint8_t pad[2];
+    uint8_t poke[TEAM_MAX][POKE_SIZE];
+};
+struct AskMove { uint16_t id; uint8_t pp, ppMax, flags; };   // flags: Bit 0-3 waehlbare Ziele (Pos), Bit 7 einsetzbar
+struct AskMon  { uint16_t species; uint8_t level, hp; };     // hp in %, 0 = besiegt / leer
+struct Ask {                                    // Host -> Gast: du bist dran
+    uint8_t  id, seconds;
+    uint16_t species, hp, hpMax;
+    uint8_t  level, bench;                      // bench = noch kampffaehige Pokemon auf der Bank
+    AskMove  move[MOVES];
+    AskMon   mon[4];                            // nach Pos
+};
+struct Choice { uint8_t id, move, target; };    // target 0xFF = keins gewaehlt
+struct Over   { uint8_t id; };
+#pragma pack(pop)
+
+static const uint8_t MOVE_OK = 0x80, NO_TARGET = 0xFF;
+static const int FRAG = 31, FRAG_DATA = 28;
+
+inline int BlobSize(uint8_t kind) {
+    switch (kind) {
+        case B_TEAM:   return (int)sizeof(Team);
+        case B_ASK:    return (int)sizeof(Ask);
+        case B_CHOICE: return (int)sizeof(Choice);
+        case B_OVER:   return (int)sizeof(Over);
+        default:       return 0;
+    }
+}
+static const int BLOB_MAX = (int)sizeof(Team);
+
+inline uint32_t Crc32(const uint8_t *p, int n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (int i = 0; i < n; i++) { c ^= p[i]; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u))); }
+    return ~c;
+}
+inline int Parts(int size) { return (size + 4 + FRAG_DATA - 1) / FRAG_DATA; }
+
+class Sender {
+public:
+    void Clear() { head = count = 0; }
+    int  Pending() const { return count; }
+    bool Put(uint8_t kind, const void *data) {
+        int size = BlobSize(kind), parts = Parts(size);
+        if (!size || count + parts > CAP) return false;
+        const uint8_t *d = (const uint8_t *)data;
+        uint32_t crc = Crc32(d, size);
+        for (int i = 0; i < parts; i++) {
+            uint8_t *f = q[(head + count++) % CAP];
+            memset(f, 0, FRAG);
+            f[0] = kind; f[1] = (uint8_t)i; f[2] = (uint8_t)parts;
+            for (int j = 0; j < FRAG_DATA; j++) {
+                int at = i * FRAG_DATA + j;
+                if (at < size) f[3 + j] = d[at];
+                else if (at < size + 4) f[3 + j] = (uint8_t)(crc >> (8 * (at - size)));
+            }
+        }
+        return true;
+    }
+    bool Next(uint8_t out[FRAG]) {
+        if (!count) return false;
+        memcpy(out, q[head], FRAG);
+        head = (head + 1) % CAP;
+        count--;
+        return true;
+    }
+private:
+    static const int CAP = 48;
+    uint8_t q[CAP][FRAG];
+    int head = 0, count = 0;
+};
+
+class Receiver {
+public:
+    void Clear() { kind = 0; next = 0; }
+    // Art der fertigen Nachricht oder B_NONE. Danach steht der Inhalt in Data().
+    uint8_t Feed(const uint8_t f[FRAG]) {
+        uint8_t k = f[0];
+        int size = BlobSize(k);
+        if (!size || f[2] != Parts(size) || f[1] >= f[2]) { Clear(); return B_NONE; }
+        if (f[1] == 0) { kind = k; next = 0; }
+        else if (k != kind || f[1] != next) { Clear(); return B_NONE; }
+        memcpy(buf + f[1] * FRAG_DATA, f + 3, FRAG_DATA);
+        if (++next < f[2]) return B_NONE;
+        Clear();
+        uint32_t crc = 0;
+        for (int i = 0; i < 4; i++) crc |= (uint32_t)buf[size + i] << (8 * i);
+        return crc == Crc32(buf, size) ? k : (uint8_t)B_NONE;
+    }
+    const uint8_t *Data() const { return buf; }
+private:
+    uint8_t kind = 0, next = 0;
+    uint8_t buf[BLOB_MAX + 4 + FRAG_DATA];
+};
+
+// Ziele, die der Mitspieler auf Platz 2 selbst waehlen darf, je nach Zielart der Attacke (0 = das Spiel bestimmt es).
+// Zielarten der 6. Generation: 0 ein anderes Pokemon, 1 selbst oder Partner, 2 Partner, 3 ein Gegner
+inline uint8_t TargetMask(int type) {
+    switch (type) {
+        case 0:  return (1 << POS_FOE1) | (1 << POS_FOE2) | (1 << POS_HOST);
+        case 1:  return (1 << POS_GUEST) | (1 << POS_HOST);
+        case 3:  return (1 << POS_FOE1) | (1 << POS_FOE2);
+        default: return 0;
+    }
+}
+
+// Auswahl des Gastes: Attacke, dann (wenn es mehr als eins gibt) das Ziel
+class Picker {
+public:
+    enum Step : uint8_t { P_OFF, P_MOVE, P_TARGET };
+    enum Pad : uint8_t { UP, DOWN, LEFT, RIGHT, OK, BACK };
+    void Start(const Ask &a) { ask = a; step = P_MOVE; if (move >= MOVES || !Usable(move)) for (move = 0; move < MOVES - 1 && !Usable(move); move++) {} }
+    void Stop() { step = P_OFF; }
+    Step State() const { return step; }
+    int  Move() const { return move; }
+    int  Target() const { return target; }
+    const Ask &View() const { return ask; }
+    bool Usable(int m) const { return (ask.move[m].flags & MOVE_OK) != 0; }
+    uint8_t Mask(int m) const {                 // waehlbare Ziele, die noch stehen
+        uint8_t r = 0;
+        for (int p = 0; p < 4; p++) if ((ask.move[m].flags >> p & 1) && ask.mon[p].hp) r |= (uint8_t)(1 << p);
+        return r;
+    }
+    // true = fertig, Auswahl in out
+    bool Press(Pad k, Choice &out) {
+        if (step == P_MOVE) {
+            int m = move;
+            if (k == LEFT || k == RIGHT) m ^= 1;
+            else if (k == UP || k == DOWN) m ^= 2;
+            if (m != move) { if (ask.move[m].id) move = m; return false; }
+            if (k != OK || !Usable(move)) return false;
+            uint8_t mask = Mask(move);
+            if (mask & (mask - 1)) {
+                step = P_TARGET;
+                static const uint8_t first[4] = { POS_FOE1, POS_FOE2, POS_HOST, POS_GUEST };
+                for (int i = 0; i < 4; i++) if (mask >> first[i] & 1) { target = first[i]; break; }
+                return false;
+            }
+            uint8_t t = NO_TARGET;
+            for (int p = 0; p < 4; p++) if (mask >> p & 1) t = (uint8_t)p;
+            out = Choice{ ask.id, (uint8_t)move, t };
+            step = P_OFF;
+            return true;
+        }
+        if (step != P_TARGET) return false;
+        if (k == BACK) { step = P_MOVE; return false; }
+        if (k == OK) { out = Choice{ ask.id, (uint8_t)move, (uint8_t)target }; step = P_OFF; return true; }
+        static const uint8_t order[4] = { POS_FOE1, POS_FOE2, POS_HOST, POS_GUEST };
+        int at = 0, d = (k == RIGHT || k == DOWN) ? 1 : 3;
+        for (int i = 0; i < 4; i++) if (order[i] == target) at = i;
+        for (int i = 0; i < 4; i++) { at = (at + d) & 3; if (Mask(move) >> order[at] & 1) { target = order[at]; break; } }
+        return false;
+    }
+private:
+    Ask ask = {};
+    Step step = P_OFF;
+    int move = 0, target = POS_FOE1;
+};
+
+} // namespace Coop

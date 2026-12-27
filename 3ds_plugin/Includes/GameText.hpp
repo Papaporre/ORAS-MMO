@@ -18,6 +18,7 @@ void Preload(Hero::ByteSource &romfs);
 void Serve(Hero::ByteSource &romfs);
 
 const char *Species(u16 id);       // UTF-8 en el idioma que se ve (Lang::Shown); nullptr si aún no está (usar el de respaldo)
+const char *Move(u16 id);          // Koop: Attacken in der Sprache des Plugins; nullptr = nicht geladen
 const char *Location(u16 locId);   // id de lugar del juego (HoennZones: location_id)
 const char *SpeciesEn(u16 id);     // inglés (para el OSD, que solo tiene letras latinas)
 const char *LocationEn(u16 locId);

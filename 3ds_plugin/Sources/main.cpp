@@ -513,6 +513,18 @@ void UiSendAt(u8 type, u8 anim, u8 btype, const char *msg, u16 zone, float x, fl
     App::QueuePacket(p);
 }
 
+// Koop: Teil einer groesseren Nachricht (CoopWire.hpp): 16 Bytes in map_id/x/y/z, 20 Bytes in msg. Name und Version bleiben,
+// weil der Server beides liest.
+void UiSendRaw(u8 type, u8 anim, u8 btype, const void *spot16, const char msg20[20]) {
+    PlayerPacket p;
+    FillCommon(p, type);
+    p.anim = anim;
+    p.btype = btype;
+    memcpy(&p.map_id, spot16, 16);
+    memcpy(p.msg, msg20, 20);
+    App::QueuePacket(p);
+}
+
 // Para el menú propio (Ui.cpp)
 void UiSendSimple(u8 type, u8 anim, u8 btype, const char *msg) { QueueSimple(type, anim, btype, msg); }
 
