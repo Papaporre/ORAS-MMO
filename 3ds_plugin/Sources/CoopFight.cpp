@@ -343,9 +343,10 @@ Built Build(u32 ev, u32 gs, const Team *team, const char *name) {
     if (!own || !Ok(setup, 0x100) || R8(setup) != 1 || R8(setup + 1) > 1 || R8(setup + 0x48) || R8(setup + 0x4B)) return UNCHANGED;
     u8 multi = R8(setup + 0x49);
     u32 mine = R32(setup + 0x4C), foe = R32(setup + 0x50), tr = R32(setup + 0x70), gm = R32(gs + 0x1C);
-    if ((multi != 0 && multi != 4) || !Ok(mine, 0x1C) || !Ok(foe, 0x1C) || !Ok(tr, 0x38) || (R32(ev + 0x27C) & 1)) return UNCHANGED;
+    if ((multi != 0 && multi != 3 && multi != 4) || !Ok(mine, 0x1C) || !Ok(foe, 0x1C) || !Ok(tr, 0x38) || (R32(ev + 0x27C) & 1)) return UNCHANGED;
     int foes = Count(foe);
-    if (foes < 1 || foes > 6 || (multi == 4 && (!R32(setup + 0x58) || !R32(setup + 0x78)))) return UNCHANGED;
+    if (foes < 1 || foes > 6 || (multi && (!R32(setup + 0x58) || !R32(setup + 0x78)))) return UNCHANGED;
+    if (multi == 3 && (!Ok(R32(setup + 0x54), 0x1C) || !Ok(R32(setup + 0x58), 0x1C) || Count(R32(setup + 0x58)) < 1 || !R32(setup + 0x74))) return UNCHANGED;
     int use[6], n = 0;
     for (int i = 0; i < Count(own); i++) if (CanFight(Mon(own, i))) use[n++] = i;
     if (!n) return UNCHANGED;
@@ -397,6 +398,10 @@ Built Build(u32 ev, u32 gs, const Team *team, const char *name) {
         for (int i = 0; i < foes; i++) ((F2)fPartyAdd)(i & 1 ? foe2 : foe, Mon(all, i));
         if (foes == 1) ((F2)fPartyAdd)(foe2, Mon(all, 0));
         FreeParty(all);
+    }
+    if (multi == 3) {                                        // jemand aus der Handlung stand schon neben uns: der Mitspieler loest ihn ab
+        FreeParty(R32(setup + 0x54));
+        Log::Write("koop: Mitspieler kaempft statt des Partners der Handlung");
     }
     W32(setup + 0x54, pal);
     W32(setup + 0x74, palTr);

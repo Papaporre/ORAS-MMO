@@ -64,6 +64,7 @@ static Spot  s_hostSpot = {}, s_target = {}, s_home = {};
 static Trip  s_trip = T_NONE;
 static u32   s_mapChange = 0;                      // gefundene Adresse (Omega Rubin liegt 8 Bytes weiter hinten)
 static bool  s_tripHome = false, s_warpOk = false;
+static bool  s_tripStay = false;                    // nur die Karte neu laden: Figuren, die es nach der Szene nicht mehr gibt, verschwinden
 static u64   s_tripAt = 0;
 // Als Gast beim Host: Trainer in der Naehe entdecken einen nicht (sonst zieht der eigene, noch unbesiegte Trainer den
 // Gast sofort in einen Kampf). Endet mit dem Rueckweg, beim Verlassen der Karte oder HIDE_DIST vom Ankunftsort entfernt.
@@ -77,6 +78,7 @@ static u8    s_tripHost = 0;
 // ---- Doppelkampf
 static void Toast(const char *fmt, const char *name, const char *second = "");
 static u8 FindPartner(u8 keep, char *name, size_t cap);
+static Spot Here();
 static Sender   s_out;                             // wartet auf den Netz-Thread
 static Receiver s_in;
 static u8       s_blobTo = 0, s_inFrom = 0;
@@ -114,12 +116,18 @@ static int      s_shareCount = -1;
 static const u32 EVENTWORK_OFF = 0x13140, EV_FLAGS = 0x2F4, TRAINER_FLAG = 0x6CC;   // im Spielstand: Schalter der Ereignisse
 static const u32 MMM_LIST = 0x369C, MMM_COUNT = 0x36A0, MM_SIZE = 0xAB0;            // Figuren der Karte
 
-// ---- Arenasieg teilen (CoopStory.hpp)
+// ---- Arenasieg und Kaempfe der Handlung teilen (CoopStory.hpp)
 static Shot       s_shotBase, s_shotNow;           // nur Spiel-Thread: Stand vor dem Kampf / eben gelesen
+static Shot       s_shotFree;                      // Host: Stand, als er zuletzt frei stand
+static u64        s_freeAt = 0;                    // wann gelesen, 0 = noch nie
+static u16        s_storyZone = 0;                 // Host: hier wurde gekaempft
 static StoryWatch s_storyWatch;                    // Host: Kampf vorbei, Szene auch?
 static char       s_storyWith[16] = "";            // Host: wer mitgekaempft hat
 static StoryWin   s_storyOut, s_storyIn, s_storyPut;       // Host: zu schicken / Mitspieler: bekommen / Zwischenspeicher zum Senden
 static char       s_storyTo[16] = "";              // Host: an wen (Name: die Nummer aendert sich beim Neuverbinden)
+static StoryWin   s_storyQ[3];                     // Host: weitere Siege, solange die Antwort auf den vorigen fehlt (Reihenfolge zaehlt)
+static char       s_storyQTo[3][16];
+static int        s_storyQn = 0;
 static int        s_storyTries = 0;                // Host: noch so oft senden, 0 = fertig
 static u64        s_storyNext = 0, s_storyDoneAt = 0;
 static bool       s_storyOpen = false;             // Host: noch keine Antwort
@@ -160,6 +168,14 @@ static void PumpBlobs() {                          // Netz-Thread, je Durchlauf 
         UiSendRaw(MMO_PKT_EVENT_RESP, to, BLOB_BTYPE, f, m);
     }
 }
+static const char *KindText(u8 k) { return k == WIN_GYM ? "Arenasieg" : k == WIN_PROBE ? "Probe" : "Story-Sieg"; }
+// Mit Lock. Diesen Sieg ab jetzt schicken
+static void StorySend(const StoryWin &w, const char *to, u64 now) {
+    s_storyOut = w;
+    snprintf(s_storyTo, sizeof(s_storyTo), "%s", to);
+    s_storyTries = w.kind == WIN_PROBE ? 2 : 40;            // alle 15 s, also 10 Minuten
+    s_storyNext = now; s_storyDone = false; s_storyOpen = true;
+}
 static void StoryPut(u64 now) {                    // Netz-Thread, wenn der Weg frei ist: Antwort oder Arenasieg
     u8 to = 0;
     char want[16], name[16];
@@ -171,6 +187,15 @@ static void StoryPut(u64 now) {                    // Netz-Thread, wenn der Weg 
             if (s_shareOut.Put(B_STORYACK, &a)) s_shareTo = s_ackTo;
             s_ackTo = 0;
             return;
+        }
+        // Der vorige ist beantwortet (oder niemand hat sich mehr gemeldet): der naechste ist dran
+        if (s_storyQn && (!s_storyOpen || (!s_storyTries && now > s_storyNext + 150000))) {
+            char to[16];
+            memcpy(to, s_storyQTo[0], sizeof(to));
+            s_storyPut = s_storyQ[0];
+            s_storyQn--;
+            for (int i = 0; i < s_storyQn; i++) { s_storyQ[i] = s_storyQ[i + 1]; memcpy(s_storyQTo[i], s_storyQTo[i + 1], 16); }
+            StorySend(s_storyPut, to, now);
         }
         if (!s_storyTries || now < s_storyNext) return;
         memcpy(want, s_storyTo, sizeof(want));
@@ -185,19 +210,20 @@ static void StoryPut(u64 now) {                    // Netz-Thread, wenn der Weg 
     s_shareTo = to;
     s_storyTries--;
     s_storyNext = now + 15000;
-    Log::Write("koop: %s an J%u geschickt", s_storyPut.probe ? "Arena-Probe" : "Arenasieg", (unsigned)to);
+    Log::Write("koop: %s an J%u geschickt", KindText(s_storyPut.kind), (unsigned)to);
 }
 static void OnStoryAck(u8 id, const StoryAck &a, u64 now) { // mit Lock
     if (a.id != s_storyOut.id || !s_storyOpen) return;
     s_storyOpen = false;
-    Log::Write("koop: J%u zu %s #%08lX: %s (%u andere Werte verschieden)", (unsigned)id, s_storyOut.probe ? "Arena-Probe" : "Arenasieg",
+    Log::Write("koop: J%u zu %s #%08lX: %s (%u andere Werte verschieden)", (unsigned)id, KindText(s_storyOut.kind),
                (unsigned long)a.id, VerdictText(a.verdict), (unsigned)a.others);
     s_storyTries = 0;
-    if (s_storyOut.probe) return;
+    if (s_storyOut.kind == WIN_PROBE) return;
+    bool gym = s_storyOut.kind == WIN_GYM;
     s_storyDone = a.verdict == V_DONE;
     s_storyDoneAt = now;
-    if (a.verdict == V_DONE) Toast("%s hat den Orden auch!", s_storyTo);
-    else if (a.verdict != V_ALREADY) Toast("%s bekommt den Orden nicht", s_storyTo, a.verdict == V_DECLINED ? "Er will selbst kaempfen" : "Verschiedene Spielstaende: selbst kaempfen");
+    if (a.verdict == V_DONE) Toast(gym ? "%s hat den Orden auch!" : "%s ist auch so weit!", s_storyTo);
+    else if (a.verdict != V_ALREADY) Toast(gym ? "%s bekommt den Orden nicht" : "%s muss das selbst schaffen", s_storyTo, a.verdict == V_DECLINED ? "Er will selbst kaempfen" : "Verschiedene Spielstaende: selbst kaempfen");
 }
 static void PumpShare(u64 now) {                   // Netz-Thread: an jeden Mitspieler, bei Aenderung und alle 20 Sekunden
     for (int i = 0; i < 2; i++) {
@@ -247,7 +273,7 @@ static void OnShare(u8 id, const u8 f[FRAG]) {     // mit Lock
         memcpy(&num, s_shareIn.Data(), 4);
         if (num == s_storyLast) { s_ackTo = id; return; }   // schon entschieden: nur noch einmal antworten
         if (s_storyHave && num == s_storyIn.id) { s_storyFrom = id; return; }
-        if (s_storyHave && !s_storyIn.probe && ((const StoryWin *)s_shareIn.Data())->probe) return;    // ein echter Sieg wartet noch
+        if (s_storyHave && s_storyIn.kind != WIN_PROBE && ((const StoryWin *)s_shareIn.Data())->kind == WIN_PROBE) return;    // ein echter Sieg wartet noch
         memcpy(&s_storyIn, s_shareIn.Data(), sizeof(s_storyIn));
         s_storyHave = true; s_storyFrom = id; s_storyAsk = SA_NONE;
         return;
@@ -256,7 +282,7 @@ static void OnShare(u8 id, const u8 f[FRAG]) {     // mit Lock
     Beaten b;
     memcpy(&b, s_shareIn.Data(), sizeof(b));
     // Er hatte den Orden schon und hat ihn jetzt nicht mehr: ohne Speichern neu geladen. Noch einmal anbieten
-    if (s_storyDone && now - s_storyDoneAt > 45000 && !s_storyTries && b.badges == s_storyOut.before) {
+    if (s_storyDone && s_storyOut.kind == WIN_GYM && now - s_storyDoneAt > 45000 && !s_storyTries && b.badges == s_storyOut.before) {
         char name[16];
         if (MMO::g_players.GetName(id, name, sizeof(name)) && !strncmp(name, s_storyTo, sizeof(name))) {
             s_storyOut.id++; s_storyOut.again = 1; s_storyTries = 40; s_storyNext = 0; s_storyDone = false; s_storyOpen = true;
@@ -281,38 +307,64 @@ static void StoryLog(const StoryWin &w) {
     for (int i = 0; i < w.nWorks && n < 170; i++) n += snprintf(t + n, sizeof(t) - n, " %X:%u>%u", (unsigned)w.work[i].id, (unsigned)w.work[i].before, (unsigned)w.work[i].after);
     if (n) Log::Write("koop:   Werte%s", t);
     n = 0;
-    for (int i = 0; i < w.nItems && n < 170; i++) n += snprintf(t + n, sizeof(t) - n, " %ux%u", (unsigned)w.item[i].id, (unsigned)w.item[i].count);
+    for (int i = 0; i < w.nItems && n < 170; i++) n += snprintf(t + n, sizeof(t) - n, " %u%s%u", (unsigned)w.item[i].id, w.item[i].count & ITEM_TAKE ? "-" : "x", (unsigned)(w.item[i].count & ITEM_NUM));
     if (n) Log::Write("koop:   Items%s", t);
+    if (w.mega || w.menu) Log::Write("koop:   Mega %u, Menue %lX", (unsigned)w.mega, (unsigned long)w.menu);
 }
-// Host: Stand merken, bevor der Kampf beginnt
+// Host: Kampf mit dem Mitspieler beginnt. Verglichen wird mit dem Stand, als der Host zuletzt frei stand: die Szene hat
+// vielleicht schon etwas geaendert. Laeuft sie noch vom vorigen Kampf her, bleibt es bei dessen Anfang.
 static void StoryBegin(u32 gs, const char *with) {
-    s_storyWatch.Stop();
     u32 gm = *(volatile u32 *)(gs + 0x1C);
-    if (!CoopStory::Read(gm, s_shotBase)) return;
+    if (!s_storyWatch.On()) {
+        if (s_freeAt) s_shotBase = s_shotFree;
+        else if (!CoopStory::Read(gm, s_shotBase)) return;
+    }
+    s_storyZone = *(volatile u16 *)(gm + 0x124);
     snprintf(s_storyWith, sizeof(s_storyWith), "%s", with);
     s_storyWatch.Begin();
 }
 // Host, auf der Karte: ist die Szene vorbei, den Unterschied schicken
 static void StoryHost(u32 gm, bool free, u64 now) {
-    if (!s_storyWatch.On()) return;
     int b = s_badges;
-    StoryWatch::What what = s_storyWatch.Step(free && !s_fightEv && b >= 0, b >= 0 && (b & ~s_shotBase.badges), now);
-    if (what == StoryWatch::W_WAIT || !CoopStory::Read(gm, s_shotNow)) return;
+    if (b < 0) { s_freeAt = 0; s_storyWatch.Stop(); return; }           // Titelbild oder anderer Spielstand
+    if (!s_storyWatch.On()) {
+        if (free && !s_fightEv && (!s_freeAt || now - s_freeAt >= 250)) s_freeAt = CoopStory::Read(gm, s_shotFree) ? now : 0;
+        return;
+    }
+    if (!s_storyWatch.Over(free && !s_fightEv, now)) return;
+    s_freeAt = 0;
+    if (!CoopStory::Read(gm, s_shotNow)) return;
     static StoryWin w;
-    DiffResult r = MakeWin(s_shotBase, s_shotNow, what == StoryWatch::W_PROBE, (u32)now | 1, w);
-    Log::Write("koop: %s: %s", w.probe ? "Arena-Probe nach dem Kampf" : "ARENASIEG", r == DIFF_OK ? "ok" : r == DIFF_BADGE ? "Orden passen nicht, wird nicht geteilt" : "zu viel geaendert, wird nicht geteilt");
+    bool gym = b & ~s_shotBase.badges;
+    DiffResult r = MakeWin(s_shotBase, s_shotNow, gym ? WIN_GYM : WIN_STORY, (u32)now | 1, w);
+    if (!gym && (!CoopStory::StoryReady() || (r == DIFF_OK && !IsStory(w)))) w.kind = WIN_PROBE;
+    w.zone = s_storyZone;
+    w.zoneEnd = *(volatile u16 *)(gm + 0x124);
+    Log::Write("koop: %s in Zone %u (jetzt %u): %s", w.kind == WIN_PROBE ? "normaler Trainer, Probe" : w.kind == WIN_GYM ? "ARENASIEG" : "STORY-SIEG",
+               (unsigned)w.zone, (unsigned)w.zoneEnd, r == DIFF_OK ? "ok" : r == DIFF_BADGE ? "Orden passen nicht, wird nicht geteilt" :
+               r == DIFF_GIFT ? "Pokemon bekommen, wird nicht geteilt" : "zu viel geaendert, wird nicht geteilt");
     StoryLog(w);
-    if (r != DIFF_OK) { if (!w.probe) Toast("Orden wird nicht geteilt", "", "Dein Mitspieler muss selbst kaempfen"); return; }
+    if (r != DIFF_OK) {
+        if (r == DIFF_GIFT) Toast("%s muss das selbst machen", s_storyWith, "Sonst fehlt ihm das Pokemon");
+        else if (w.kind != WIN_PROBE) Toast("Fortschritt wird nicht geteilt", "", "Dein Mitspieler muss selbst kaempfen");
+        return;
+    }
     Lock l(s_mutex);
-    if (w.probe && !s_storyOut.probe && (s_storyOpen || s_storyDone)) return;      // ein echter Sieg geht vor: unterwegs oder vielleicht noch einmal noetig
-    s_storyOut = w;
-    memcpy(s_storyTo, s_storyWith, sizeof(s_storyTo));
-    s_storyTries = w.probe ? 2 : 40;                        // alle 15 s, also 10 Minuten
-    s_storyNext = now; s_storyDone = false; s_storyOpen = true;
+    bool probe = w.kind == WIN_PROBE;
+    if (probe && s_storyOut.kind != WIN_PROBE && (s_storyOpen || (s_storyDone && s_storyOut.kind == WIN_GYM))) return;      // ein echter Sieg geht vor: unterwegs oder vielleicht noch einmal noetig
+    if (s_storyQn || (s_storyOpen && s_storyOut.kind != WIN_PROBE)) {
+        if (probe) return;
+        if (s_storyQn >= 3) { Toast("Fortschritt wird nicht geteilt", "", "Dein Mitspieler antwortet nicht"); return; }
+        s_storyQ[s_storyQn] = w;
+        memcpy(s_storyQTo[s_storyQn++], s_storyWith, 16);
+        Log::Write("koop: wartet, bis der vorige Sieg beantwortet ist (%d)", s_storyQn);
+        return;
+    }
+    StorySend(w, s_storyWith, now);
 }
-static void SaveBefore(const Shot &me) {                    // fuer den Notfall: der Stand vor dem Eintragen
+static void SaveBefore(const Shot &me, bool gym) {                    // fuer den Notfall: der Stand vor dem Eintragen
     char path[40];
-    snprintf(path, sizeof(path), "koop_vor_orden_%d.bin", Ones(me.badges) + 1);
+    snprintf(path, sizeof(path), gym ? "koop_vor_orden_%d.bin" : "koop_vor_story_%d.bin", Ones(me.badges) + (gym ? 1 : 0));
     File f;
     bool ok = File::Open(f, path, File::RWC | File::TRUNCATE) == 0 && f.Write(&me, sizeof(me)) == 0;
     Log::Write("koop: Sicherung %s %s", path, ok ? "geschrieben" : "FEHLER");
@@ -341,15 +393,19 @@ static void StoryGuest(u32 gs, u32 gm, bool free, u64 now) {
     u16 which[SM_OTHERS];
     if (CoopStory::Read(gm, s_shotNow)) v = JudgeWin(w, s_shotNow, others, which);
     else if (CoopStory::Ready()) return;                    // gerade nicht lesbar
+    // Nach dem letzten Orden kommen Siegesstrasse und Liga: dort gilt ein Sieg nur, wenn man auch wirklich dabei ist
+    u16 zone = *(volatile u16 *)(gm + 0x124);
+    if (w.kind == WIN_STORY && w.after == 0xFF && (v == V_OK || v == V_ASK) && zone != w.zone && zone != w.zoneEnd) v = V_PLACE;
     if (v == V_OK && w.again) v = V_ASK;                    // vielleicht hat er mit Absicht neu geladen
     if (asked == SA_NONE) {
-        Log::Write("koop: %s #%08lX: %s", w.probe ? "Arena-Probe" : "ARENASIEG des Hosts", (unsigned long)w.id, VerdictText(v));
+        Log::Write("koop: %s #%08lX: %s", KindText(w.kind), (unsigned long)w.id, VerdictText(v));
         StoryLog(w);
         for (int i = 0; i < others && i < SM_OTHERS; i++)
             Log::Write("koop:   anders: %X Host %u, du %u", (unsigned)which[i], (unsigned)w.was[which[i] - SW_BASE], (unsigned)s_shotNow.works[which[i] - SW_BASE]);
         if (others > SM_OTHERS) Log::Write("koop:   ... insgesamt %d", others);
     }
-    if (!w.probe) {
+    bool gym = w.kind == WIN_GYM;
+    if (w.kind != WIN_PROBE) {
         if (v == V_ASK && asked == SA_NONE) {
             Lock l(s_mutex);
             if (s_storyIn.id == w.id) { s_storyAsk = SA_OPEN; s_storyAskAt = now; s_storyOthers = others; }
@@ -357,9 +413,10 @@ static void StoryGuest(u32 gs, u32 gm, bool free, u64 now) {
         }
         if (v == V_ASK && asked == SA_NO) v = V_DECLINED;
         if (v == V_OK || v == V_ASK) {
-            SaveBefore(s_shotNow);
+            SaveBefore(s_shotNow, gym);
             v = CoopStory::Apply(gs, w, s_shotNow);
-            Log::Write("koop: Arenasieg %s, Orden jetzt %02X", VerdictText(v), (unsigned)CoopStory::Badges(gm));
+            Log::Write("koop: %s %s, Orden jetzt %02X", KindText(w.kind), VerdictText(v), (unsigned)CoopStory::Badges(gm));
+            s_freeAt = 0;                                   // der gemerkte Stand ist jetzt veraltet
         }
     }
     Lock l(s_mutex);
@@ -367,10 +424,15 @@ static void StoryGuest(u32 gs, u32 gm, bool free, u64 now) {
     s_storyLast = w.id;
     s_storyAck = StoryAck{ w.id, (u8)v, (u8)(others > 255 ? 255 : others) };
     s_ackTo = s_storyFrom;
-    if (w.probe) return;
-    if (v == V_DONE) Toast("Orden erhalten!", "", "Kurz pruefen, dann speichern");
-    else if (v == V_BAG) Toast("Kein Platz im Beutel fuer die TM", "", "Orden nicht uebernommen");
-    else if (v != V_ALREADY) Toast("Orden nicht uebernommen", "", v == V_DECLINED ? "Du kannst selbst kaempfen" : "Spielstaende verschieden: kaempf selbst");
+    if (w.kind == WIN_PROBE) return;
+    if (v == V_DONE) {
+        Toast(gym ? "Orden erhalten!" : "Story geschafft, gilt auch fuer dich!", "", "Kurz pruefen, dann speichern");
+        bool seen = false;                                  // andere Schalter als die der Trainer lassen Figuren kommen und gehen
+        for (int i = 0; i < w.nFlags; i++) if (!TrainerFlag(w.flags[i] & 0x7FFF)) seen = true;
+        if (seen && zone == w.zone && s_warpOk && s_trip == T_NONE && Here().ok) { s_tripStay = true; s_tripHome = false; s_trip = T_READY; s_tripAt = now; }
+    } else if (v == V_BAG) Toast("Kein Platz im Beutel", "", gym ? "Orden nicht uebernommen" : "Fortschritt nicht uebernommen");
+    else if (v != V_ALREADY) Toast(gym ? "Orden nicht uebernommen" : "Fortschritt nicht uebernommen", "",
+                                   v == V_DECLINED ? "Du kannst selbst kaempfen" : v == V_PLACE ? "Du warst nicht beim Host" : "Spielstaende verschieden: kaempf selbst");
 }
 
 // Spiel-Thread, solange der Spieler auf der Karte ist
@@ -501,9 +563,10 @@ static const char *StepText(char c) {
 }
 
 // Mit Lock aufrufen
-static void EndTrip() { s_trip = T_NONE; }
+static void EndTrip() { s_trip = T_NONE; s_tripStay = false; }
 static void Arrive(u64 now, u8 &tell) {
-    if (!s_tripHome) { s_logic.Arrived(now); tell = s_tripHost; Toast(s_eyeOn ? "Du bist da! Trainer sehen dich hier nicht" : "Du bist da!", "", "L lange halten: zurueck"); }
+    if (s_tripStay) {}
+    else if (!s_tripHome) { s_logic.Arrived(now); tell = s_tripHost; Toast(s_eyeOn ? "Du bist da! Trainer sehen dich hier nicht" : "Du bist da!", "", "L lange halten: zurueck"); }
     else { s_home.ok = false; s_hide = false; Toast("Wieder zurueck", ""); }
     Log::Write("koop: Teleport angekommen (%lu ms)", (unsigned long)(now - s_tripAt));
     EndTrip();
@@ -635,10 +698,11 @@ bool GameFrame(bool free, u16 zone, u64 now) {
             Game::LocalState st = Game::Snapshot();
             still = free && st.valid && OnFoot(st) && st.moveState == MOVE_IDLE ? still + 1 : 0;
             if (still >= 5) { still = 0; warp = true; }
+            else if (now - s_tripAt > 20000 && s_tripStay) { Log::Write("koop: Karte nicht neu geladen, stand nicht still"); EndTrip(); }
             else if (now - s_tripAt > 20000) { Toast("Teleport abgebrochen", ""); step = STEP_STILL; stepTo = s_tripHost; EndTrip(); }
         } else if (s_trip == T_GOING) {
             if (free && zone != 0xFFFF && now - s_tripAt > 1200) Arrive(now, tell);
-            else if (now - s_tripAt > 20000) { Log::Write("koop: Teleport ohne Ankunft (Zone %u)", (unsigned)zone); step = STEP_LOST; stepTo = s_tripHost; EndTrip(); }
+            else if (now - s_tripAt > 20000) { Log::Write("koop: Teleport ohne Ankunft (Zone %u)", (unsigned)zone); step = STEP_LOST; stepTo = s_tripStay ? 0 : s_tripHost; EndTrip(); }
         }
     }
     if (tell) UiSendSimple(MMO_PKT_EVENT_RESP, tell, HERE_BTYPE, MAGIC);
@@ -648,14 +712,17 @@ bool GameFrame(bool free, u16 zone, u64 now) {
 
 void Warp(u32 gs) {
     Spot t;
+    bool stay;
     {
         Lock l(s_mutex);
+        stay = s_tripStay;
+        if (stay) { Spot h = Here(); if (h.ok) s_target = h; }
         t = s_target;
-        if (!s_tripHome) { s_home = Here(); s_hide = true; }
+        if (!s_tripHome && !stay) { s_home = Here(); s_hide = true; }
         s_trip = T_GOING;
         s_tripAt = osGetTime();
     }
-    if (!s_tripHome) Tell(s_tripHost, STEP_GOING);
+    if (!s_tripHome && !stay) Tell(s_tripHost, STEP_GOING);
     float pos[3] = { t.x, t.z, t.y };                      // Spiel: x, Hoehe, y
     Log::Write("koop: Teleport nach Zone %u (%.1f, %.1f, %.1f) Richtung %u", (unsigned)t.zone, (double)t.x, (double)t.y, (double)t.z, (unsigned)t.dir);
     void *ev = ((MapChangeFn)s_mapChange)(gs, t.zone, pos, t.dir, 0, 0, 0, 1, 0, 1);
@@ -752,7 +819,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 9 (Arenasiege gelten fuer beide), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 10 (Arenasiege und Kaempfe der Handlung gelten fuer beide), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
@@ -847,7 +914,7 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
             if (s_logic.OnHere(id)) { s_joined = true; Toast("%s ist da!", name); Log::Write("koop: J%u ist da", (unsigned)id); }
         } else if (s_logic.OnNo(id)) Log::Write("koop: J%u sagt noch nicht", (unsigned)id);
     } else {
-        bool trip = s_trip == T_READY && !s_tripHome && id == s_tripHost;      // noch nicht losgegangen: hier bleiben
+        bool trip = s_trip == T_READY && !s_tripHome && !s_tripStay && id == s_tripHost;      // noch nicht losgegangen: hier bleiben
         if (trip) EndTrip();
         if (s_logic.OnEnd(id) || trip) Toast("%s kaempft allein weiter", name);
     }
@@ -1105,7 +1172,7 @@ bool Draw(const Screen &top, u64 now) {
                     if (s_logic.Answer(true, o)) {
                         s_out.Clear(); s_blobTo = o.to; s_giveTeam = true;
                         if (warp) {
-                            s_target = s_hostSpot; s_tripHost = o.to; s_tripHome = false;
+                            s_target = s_hostSpot; s_tripHost = o.to; s_tripHome = false; s_tripStay = false;
                             s_trip = T_READY; s_tripAt = now;
                             step = STEP_READY; stepTo = o.to;
                         } else {                                  // Host auf dem Wasser oder andere Spielversion
@@ -1128,18 +1195,18 @@ bool Draw(const Screen &top, u64 now) {
                 if (shownId != s_storyIn.id) shownId = s_storyIn.id;        // erst ab dem zweiten Bild zaehlt eine Taste
                 else if (pressed & Key::Start) s_storyAsk = SA_YES;
                 else if (pressed & Key::L) s_storyAsk = SA_NO;
-                if (s_storyOthers) snprintf(a, sizeof(a), "Orden uebernehmen? Handlung ist an %d Stellen anders", s_storyOthers);
+                if (s_storyOthers) snprintf(a, sizeof(a), "%s uebernehmen? Handlung ist an %d Stellen anders", s_storyIn.kind == WIN_GYM ? "Orden" : "Sieg", s_storyOthers);
                 else snprintf(a, sizeof(a), "Orden noch einmal uebernehmen?");
                 snprintf(b, sizeof(b), "START: Ja     L: Nein, selbst kaempfen");
                 edge = Color(255, 122, 89);
                 lSince = 0;
             } else if (s_trip == T_READY) {
-                snprintf(a, sizeof(a), "Teleport: bleib kurz stehen");
+                snprintf(a, sizeof(a), s_tripStay ? "Karte wird neu geladen: bleib kurz stehen" : "Teleport: bleib kurz stehen");
             } else if (s_trip == T_NONE && s_home.ok && s_canJoin && (down & Key::L)) {   // zurueck
                 if (!lSince) lSince = now;
                 else if (now - lSince >= 1500) {
                     lSince = 0;
-                    s_target = s_home; s_tripHome = true; s_trip = T_READY; s_tripAt = now;
+                    s_target = s_home; s_tripHome = true; s_tripStay = false; s_trip = T_READY; s_tripAt = now;
                 } else snprintf(a, sizeof(a), "L halten: zurueck zu deinem Ort");
             } else lSince = 0;
         }
