@@ -27,8 +27,10 @@ typedef u32 (*F6)(u32, u32, u32, u32, u32, u32);
 
 // ---- Spiel
 static CoopFight::Native N;
-static u32  fCallNew, fSetupNew, fSetupFree, fAfterBattle;
+static u32  fCallNew, fSetupNew, fSetupFree, fAfterBattle, fRandom;
 static bool s_ok = false;
+static bool s_early = false;                                 // Host legt den Startwert selbst fest, der Gast kann sofort laden
+static u32 RandomHook(u32 state);
 // ---- DllBattle.cro (Abstand vom Anfang des Moduls)
 static const u32 OFF_GLOBALS = 0x15A00, OFF_PAYLOAD = 0x7A960;
 static const u32 OFF_RECORD = 0xBF88, SLOT_RECORD = 0xDBD4C, SLOT_RECORD_REPLAY = 0xDBD5C;    // Befehl "Eingaben aufzeichnen"
@@ -44,6 +46,15 @@ typedef u32 (*ClientFn)(u32 client, u32 *seq);               // 0 = naechstes Bi
 static const u32 EV_SIZE = 0x290, EV_SETUP = 0x30, EV_SITU = 0x248, REC_MAX = 0xC00;
 static const int TEACH_ASK = 5, TEACH_NEXT = 1, TEACH_DONE = 2;
 
+} // namespace CoopMirror
+extern "C" {
+u32 g_coopRandomGo = 0;
+__attribute__((naked, noinline)) u32 CoopRandomOrig(u32) {
+    asm volatile("push {r4-r6, lr}\n mov r4, r0\n ldr ip, =g_coopRandomGo\n ldr pc, [ip]\n .ltorg\n");
+}
+}
+namespace CoopMirror {
+
 bool Resolve() {
     struct Row { u32 *fn; u32 at; const char *name; u32 sig[5]; };
     static const Row k[] = {
@@ -51,13 +62,15 @@ bool Resolve() {
         { &fSetupNew,    0x001D6E0C, "SetupNew",    { 0xE92D47F0, 0xE24DD008, 0xE1A04000, 0xE1A08001, 0xE5900050 } },
         { &fSetupFree,   0x001D7C0C, "SetupFree",   { 0xE92D41F0, 0xE3A04000, 0xE1A05000, 0xE1A08004, 0xE0856104 } },
         { &fAfterBattle, 0x00367D14, "AfterBattle", { 0xE92D4010, 0xE1A04000, 0xE3A000F1, 0, 0xE59F0014 } },
+        { &fRandom,      0x001122EC, "Random",      { 0xE92D4070, 0xE1A04000, 0, 0xE1A05000, 0xE1A01000 } },
     };
     s_ok = CoopFight::GetNative(N);
     for (const Row &r : k) {
         *r.fn = GameAddr::Match(r.at, r.sig, 5) ? r.at : GameAddr::Find(r.at, r.sig, 5);
         if (!*r.fn) { s_ok = false; Log::Write("bild: %s passt nicht", r.name); }
     }
-    Log::Write("bild: gemeinsames Kampfbild %s", s_ok ? "bereit" : "AUS");
+    if (s_ok && !s_early) s_early = CoopFight::Jump(fRandom, (u32)RandomHook, g_coopRandomGo);
+    Log::Write("bild: gemeinsames Kampfbild %s%s", s_ok ? "bereit" : "AUS", s_ok && !s_early ? " (Startwert erst spaeter)" : "");
     return s_ok;
 }
 
@@ -105,6 +118,19 @@ static bool s_host = false, s_seedSent = false;
 static u8   s_hostId = 0;
 static u32  s_hostSetup = 0, s_hostBase = 0;
 static u16  s_hostAt = 0;
+static u32  s_mySeed[4];
+static volatile bool s_seedUsed = true;
+
+// Das Spiel wuerfelt den Startwert des Zufalls beim Einrichten des Kampfmoduls. Fuer unseren Kampf nehmen wir den, den der
+// Gast schon hat. Der Zustand liegt im Hauptmodul bei +0x18, die Vorbereitung bei +0x10: nur dieser eine Aufruf ist gemeint.
+static u32 RandomHook(u32 state) {
+    u32 r = CoopRandomOrig(state);
+    if (!s_seedUsed && s_host && Ok(state - 8) && R32(state - 8) == s_hostSetup) {
+        memcpy((void *)state, s_mySeed, sizeof(s_mySeed));
+        s_seedUsed = true;
+    }
+    return r;
+}
 
 static bool SendSide(u8 id, u8 side, u32 party, int &n) {
     static FightMon m;
@@ -143,6 +169,8 @@ bool HostSend(u32 ev, const Team &team, const char *name) {
     h.lang = R8(me + 8 + 0x2D);
     memcpy(h.name, (const void *)(me + 8 + 0x48), sizeof(h.name));
     for (int i = 0; name[i] && i < (int)sizeof(h.pal) - 1; i++) h.pal[i] = name[i];
+    u32 cfg = R32(setup + 0x88);
+    h.config = Ok(cfg, 8) ? R32(cfg + 4) & 15 : 0;
     int a, b, c;
     if (h.hosts + h.foes + h.foes2 + h.pals > MONS_MAX || !SendBlob(B_FIGHT, &h) || !SendSide(h.id, POS_HOST, R32(setup + 0x4C), a) ||
         !SendSide(h.id, POS_FOE1, R32(setup + 0x50), b) || !SendSide(h.id, POS_FOE2, R32(setup + 0x58), c)) {
@@ -151,6 +179,15 @@ bool HostSend(u32 ev, const Team &team, const char *name) {
     }
     s_hostSetup = setup; s_hostBase = 0; s_hostAt = 0; s_seedSent = false; s_host = true;
     CoopFight::SlowMode(true);
+    if (s_early) {                                           // vom Spiel gewuerfelt, nur eben jetzt schon
+        CoopRandomOrig((u32)s_mySeed);
+        FightSeed s;
+        s.id = s_hostId;
+        memcpy(s.seed, s_mySeed, sizeof(s.seed));
+        s_seedUsed = false;
+        s_seedSent = SendBlob(B_SEED, &s);
+        if (!s_seedSent) s_seedUsed = true;                  // dann wie frueher, wenn der Kampf geladen ist
+    }
     Log::Write("bild: Kampf #%u geschickt (%d + %u gegen %d + %d, Trainer %u / %u)", (unsigned)h.id, a, (unsigned)h.pals, b, c,
                (unsigned)h.trainer[0], (unsigned)h.trainer[1]);
     return true;
@@ -209,9 +246,16 @@ void HostModule(u32 base) {
     Log::Write("bild: Aufzeichnung %s", ok ? "an" : "AUS");
 }
 void HostFrame() {
-    if (!s_host || s_seedSent || !s_hostBase) return;
+    static u32 checked = 0;
+    if (!s_host || !s_hostBase || (s_seedSent && checked == s_hostId)) return;
     u32 mm = MainModule(s_hostBase, s_hostSetup);
     if (!mm) return;
+    checked = s_hostId;
+    if (s_seedSent) {
+        bool ok = s_seedUsed && !memcmp((const void *)(mm + 0x28), s_mySeed, sizeof(s_mySeed));
+        Log::Write("bild: Kampf geladen, Startwert %08lX %s", (unsigned long)R32(mm + 0x28), ok ? "wie geschickt" : "NICHT uebernommen");
+        return;                                              // falls nicht: der erste Vergleich beim Gast merkt es
+    }
     FightSeed s;
     s.id = s_hostId;
     memcpy(s.seed, (const void *)(mm + 0x28), sizeof(s.seed));
@@ -219,7 +263,7 @@ void HostFrame() {
     bool ok = SendBlob(B_SEED, &s);
     Log::Write("bild: Startwert %08lX %s", (unsigned long)R32(mm + 0x28), ok ? "geschickt" : "FEHLER");
 }
-void HostEnd() { s_host = false; s_hostBase = 0; CoopFight::SlowMode(false); }
+void HostEnd() { s_host = false; s_seedUsed = true; s_hostBase = 0; CoopFight::SlowMode(false); }
 
 // =============================================================================================
 // Gast: denselben Kampf noch einmal rechnen
@@ -242,6 +286,7 @@ static u32       s_nTaught = 0, s_usedTaught = 0;
 static u32       s_ev = 0, s_base = 0;                       // Ereignis / Kampfmodul, wenn unsere Haken sitzen
 static bool      s_done = false;
 static volatile u32 s_waitAt = 0;                            // wann zuletzt auf den Host gewartet wurde
+static u32       s_config[0x40 / 4];                          // Einstellungen fuer diesen Kampf
 static u32       s_status[0x180 / 4];                        // "wer spielt": der Host. Muss den ganzen Kampf leben
 static bool      s_told = false;
 
@@ -289,7 +334,7 @@ bool IsEvent(u32 ev) { return s_ev && ev == s_ev; }
 bool Behind() {
     if (s_broken || s_over) return false;
     if (s_load) return osGetTime() - s_loadAt < 25000;
-    return s_run && Now32() - s_waitAt > 400;
+    return s_run && Now32() - s_waitAt > 200;
 }
 
 bool WantStart(u64 now) {
@@ -355,6 +400,12 @@ static bool Prepare(u32 ev, u32 gs, u32 heap, const Team &own) {
     W32(setup + 0x5C, (u32)s_status);
     W32(setup + 0x84, 0);                                    // Pokedex: hier wird nichts eingetragen
     W32(setup + 0xB8, 0);                                    // O-Kraefte des Gastes gelten beim Host nicht
+    u32 cfg = R32(setup + 0x88);
+    if (Ok(cfg, sizeof(s_config))) {                         // eigene Einstellungen, nur Tempo und Kampfstil wie beim Host
+        memcpy(s_config, (const void *)cfg, sizeof(s_config));
+        s_config[1] = (s_config[1] & ~15u) | (h.config & 15);
+        W32(setup + 0x88, (u32)s_config);
+    }
     // Wiedergabe: Aufzeichnung (leer, waechst mit) und Startwert
     u32 rec = ((F2)N.make)(REC_MAX, heap);
     if (!rec) return false;

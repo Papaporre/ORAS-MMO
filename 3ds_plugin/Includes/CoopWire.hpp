@@ -61,6 +61,7 @@ struct FightHead {                              // aus der Kampf-Vorbereitung de
     uint8_t  situ[0x28], enc[0x18], cond[0x28];  // Ort und Wetter / Einblendung und Musik / Bedingungen
     uint8_t  ids[8], lang, name[26];             // wer der Host ist: davon haengen EP und Zutraulichkeit ab
     char     pal[16];                           // so heisst der Gast in diesem Kampf
+    uint8_t  config;                            // Texttempo, Kampfstil, Animationen des Hosts: beide Bilder gleich schnell
 };
 struct FightMon  { uint8_t id, side, index, pad; uint8_t poke[POKE_SIZE]; };   // side: Teilnehmer (Pos)
 struct FightSeed { uint8_t id, seed[16]; };     // Startwert des Zufalls

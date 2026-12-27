@@ -124,7 +124,7 @@ bool FighterHere() {
 }
 static void PumpBlobs() {                          // Netz-Thread, je Durchlauf wenige Pakete (die Warteschlange fasst 16)
     int most;
-    { Lock l(s_mutex); most = s_out.Pending() > 60 ? 2 : s_out.Pending() > 30 ? 3 : 5; }     // der Relay nimmt 120 Pakete je Sekunde
+    { Lock l(s_mutex); most = s_out.Pending() > 120 ? 2 : 5; }     // Relay: 120 Pakete je Sekunde, Vorrat 240. Ein Kampf hat etwa 90
     for (int i = 0; i < most; i++) {
         u8 f[FRAG], to;
         {
@@ -547,7 +547,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 8a (gemeinsames Kampfbild), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 8b (gemeinsames Kampfbild, startet sofort mit), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);

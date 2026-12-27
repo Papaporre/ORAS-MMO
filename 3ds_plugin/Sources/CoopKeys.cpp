@@ -21,7 +21,7 @@ static const u8 GAME_A = 0x10;                                // so nennt das Sp
 template <int I> static void Read(u32 self, u8 *out) {
     s_orig[I](self, out);
     if (s_locked) for (int i = 0; i < kDev[I].size; i++) out[i] = 0;
-    if (I == 0 && s_pulse && osGetTime() % 1200 < 120) out[0] |= GAME_A;
+    if (I == 0 && s_pulse && osGetTime() % 400 < 100) out[0] |= GAME_A;
 }
 static const ReadFn kMine[N] = { Read<0>, Read<1>, Read<2>, Read<3> };
 
