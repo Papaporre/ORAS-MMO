@@ -553,7 +553,11 @@ static void StartRound() { memset(s_round, 0, sizeof(s_round)); for (ExpRow &t :
 static u32 GiveRound(u32 flow) {
     bool any = false;
     for (const ExpRow &t : s_round) any |= t.exp != 0;
-    return any && (s_run || CoopMirror::Watching()) ? ((F3)(s_expBase + OFF_GIVE))(flow, R32(flow + 8) + 4 + 2 * 0x1C, (u32)s_round) : 0;
+    if (!any || (!s_run && !CoopMirror::Watching())) return 0;
+    Log::Write("koop: EP im Kampf fuer den Mitspieler: %lu / %lu / %lu ...", (unsigned long)s_round[0].exp, (unsigned long)s_round[1].exp, (unsigned long)s_round[2].exp);
+    u32 r = ((F3)(s_expBase + OFF_GIVE))(flow, R32(flow + 8) + 4 + 2 * 0x1C, (u32)s_round);
+    Log::Write("koop: ... verteilt");
+    return r;
 }
 static u32 GiveHook(u32 flow, u32 side) { StartRound(); u32 r = CoopGiveOrig(flow, side); return r | GiveRound(flow); }
 static u32 LateHook(u32 flow) { StartRound(); u32 r = CoopLateOrig(flow); return r | GiveRound(flow); }

@@ -603,12 +603,16 @@ static void HookGuest(bool early) {
     if (!ok) { s_told = true; Break("Kampfmodul passt nicht"); }
     // Echtes Menue: nur, wenn die Anzeige noch nicht aufgebaut ist. Keine Wiedergabe-Leiste, und fuer die Anzeige ein gewoehnlicher Kampf
     static const u32 kMenu[3][2] = { { 0xE92D4070, 0xE1A04000 }, { 0xE3A02000, 0xE1A00000 }, { 0xE3A02001, 0xEA019026 } };
+    // Meist finden wir das Modul schon, bevor es etwas eingerichtet hat. Zu spaet ist es erst, wenn die Anzeige (+0x14) steht.
+    u32 mm = MainModule(base, s_ev + EV_SETUP);
+    if (!early) early = !mm || !R32(mm + 0x14);
     bool menu = ok && early && R32(base + OFF_BAR - 8) == 0xE5D0004B && R32(base + OFF_BAR) == 0x1A000005;
     for (int i = 0; i < 3; i++) menu = menu && R32(base + OFF_MENU[i]) == kMenu[i][0] && R32(base + OFF_MENU[i] + 4) == kMenu[i][1];
     s_menuOk = menu && Slot(base + SLOT_ISREPLAY, base + OFF_ISREPLAY, (u32)NotReplay) && SafePatch::Code32(base + OFF_BAR, 0xEA000005);
     s_menu = M_OFF;
     Log::Write("bild: echtes Kampfmenue %s", s_menuOk ? "an" : early ? "AUS" : "AUS (zu spaet)");
     CoopKeys::Pulse(true);
+    Log::Write("bild: Kampfmodul %s", !mm ? "noch leer" : R32(mm + 0x14) ? "mit Anzeige" : "ohne Anzeige");
     Log::Write("bild: Wiedergabe %s", ok ? "haengt am Host" : "AUS");
 }
 
