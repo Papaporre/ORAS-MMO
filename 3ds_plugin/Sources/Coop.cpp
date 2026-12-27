@@ -2,6 +2,7 @@
 #include "CoopLogic.hpp"
 #include "App.hpp"
 #include "GameHook.hpp"
+#include "GameAddr.hpp"
 #include "GameState.hpp"
 #include "Log.hpp"
 #include "Players.hpp"
@@ -17,7 +18,7 @@ void UiSendAt(u8 type, u8 anim, u8 btype, const char *msg, u16 zone, float x, fl
 
 namespace Coop {
 
-static const u32  FN_BATTLE_UPDATE = 0x003DAF30;   // EventBattleCall::Update(this, GameSystem*)
+static const u32  FN_BATTLE_UPDATE = 0x003DAF30;    // EventBattleCall::Update(this, GameSystem*)
 static const u8   COOP_BTYPE = 3;                  // EVENT_*: 1 Kampf / 2 Tausch / 3 Koop-Trainerkampf
 static const char MAGIC[] = "KOOP1";
 #ifndef KOOP_BUILD
@@ -52,6 +53,7 @@ struct Spot { bool ok; u16 zone; float x, y, z; u8 dir; };
 enum Trip : u8 { T_NONE, T_READY, T_GOING };       // bereit = wartet, bis der Spieler frei steht
 static Spot  s_hostSpot = {}, s_target = {}, s_home = {};
 static Trip  s_trip = T_NONE;
+static u32   s_mapChange = 0;                      // gefundene Adresse (Omega Rubin liegt 8 Bytes weiter hinten)
 static bool  s_tripHome = false, s_warpOk = false;
 static u64   s_tripAt = 0;
 static u8    s_tripHost = 0;
@@ -152,7 +154,7 @@ void Warp(u32 gs) {
     if (!s_tripHome) Tell(s_tripHost, STEP_GOING);
     float pos[3] = { t.x, t.z, t.y };                      // Spiel: x, Hoehe, y
     Log::Write("koop: Teleport nach Zone %u (%.1f, %.1f, %.1f) Richtung %u", (unsigned)t.zone, (double)t.x, (double)t.y, (double)t.z, (unsigned)t.dir);
-    void *ev = ((MapChangeFn)FN_MAP_CHANGE)(gs, t.zone, pos, t.dir, 0, 0, 0, 1, 0, 1);
+    void *ev = ((MapChangeFn)s_mapChange)(gs, t.zone, pos, t.dir, 0, 0, 0, 1, 0, 1);
     Log::Write("koop: Ereignis angelegt %08lX", (unsigned long)(u32)ev);
 }
 
@@ -196,21 +198,16 @@ bool Install() {
     Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 2 (Teleport), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
-    for (int i = 0; i < 4; i++) {
-        u32 v = 0;
-        if (!Process::Read32(FN_BATTLE_UPDATE + i * 4, v) || v != kHead[i]) { Log::Write("koop: Code passt nicht, aus"); return false; }
-    }
-    s_hook.InitializeForMitm(FN_BATTLE_UPDATE, (u32)BattleUpdateHook);
+    u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
+    if (!at) { Log::Write("koop: Code passt nicht, aus"); return false; }
+    s_hook.InitializeForMitm(at, (u32)BattleUpdateHook);
     HookResult r = s_hook.Enable();
     s_on = r == HookResult::Success;
-    Log::Write("koop: Haken an EventBattleCall %s (%d)", s_on ? "ok" : "fehlgeschlagen", (int)r);
+    Log::Write("koop: Haken an EventBattleCall 0x%08lX %s (%d)", (unsigned long)at, s_on ? "ok" : "fehlgeschlagen", (int)r);
     static const u32 kMap[4] = { 0xE92D4070, 0xE1A04000, 0xE1A05001, 0xED2D8B08 };   // push / mov / mov / vpush {d8-d11}
-    s_warpOk = s_on;
-    for (int i = 0; i < 4; i++) {
-        u32 v = 0;
-        if (!Process::Read32(FN_MAP_CHANGE + i * 4, v) || v != kMap[i]) s_warpOk = false;
-    }
-    Log::Write("koop: Teleport %s", s_warpOk ? "bereit" : "aus");
+    s_mapChange = GameAddr::Find(FN_MAP_CHANGE, kMap, 4);
+    s_warpOk = s_on && s_mapChange != 0;
+    Log::Write("koop: Teleport %s (0x%08lX)", s_warpOk ? "bereit" : "aus", (unsigned long)s_mapChange);
     return s_on;
 }
 

@@ -1,3 +1,4 @@
+#include "GameAddr.hpp"
 #include "GameMaps.hpp"
 #include "MapLowerPanes.hpp"
 #include "Log.hpp"
@@ -12,7 +13,7 @@ namespace GameMaps {
 
 static const u32 GS_STATIC      = 0x0062F7C4;
 static const u32 TM_STUB_LIT    = 0x0019C124;     // importación de code.bin -> DllTownmap 0x3CC09654
-static const u32 RO_UNRESOLVED  = 0x0050DDA8;
+#define RO_UNRESOLVED GameAddr::RoUnresolved()
 static const u32 TM_STUB_TARGET = 0x9654;         // desplazamiento del destino dentro del CRO
 static const u32 TM_VT_PROC     = 0xF488;         // app::townmap::Proc
 static const u32 TM_VT_MAPVIEW  = 0xF4B4;         // app::townmap::MapView

@@ -1,5 +1,6 @@
 #include "GameHook.hpp"
 #include "Coop.hpp"
+#include "GameAddr.hpp"
 #include "GameState.hpp"
 #include "Log.hpp"
 #include "SkinTex.hpp"
@@ -19,22 +20,22 @@ static const u32 GS_STATIC        = 0x0062F7C4;
 static const u32 FN_GS_UPDATE     = 0x00108A48;   // GameSystem_Update(GS*) una vez por cuadro, hilo del juego
 static const u32 DLLFIELD_LIT     = 0x0019C354;   // literal del stub -> DllField 0x2708EE38
 static const u32 DLLFIELD_OFF     = 0x0008EE38;
-static const u32 RO_UNRESOLVED    = 0x0050DDA8;
+#define RO_UNRESOLVED GameAddr::RoUnresolved()
 static const u32 COMM_HDR         = 0x005871BC;   // cabecera por defecto del "compañero" (48 B)
-static const u32 FN_ADD_MODEL_RES = 0x003F5830;   // MM*(MMM*, const u16 hdr[24], u16 zone, DressUp*)
-static const u32 FN_REG_RESIDENT  = 0x003F60FC;   // (MMM*, MM*)
-static const u32 FN_DEL_MODEL     = 0x003F6C70;   // (MMM*, MM*)
-static const u32 FN_GET_BY_OBJID  = 0x004E3674;   // MM*(MMM*, u16)
-static const u32 FN_GET_DRAWMODEL = 0x004E3D94;   // dm*(MM*)
-static const u32 FN_SET_TRANSFORM = 0x003F2354;   // (MM*, PosObj*)
-static const u32 FN_COMMIT_PREV   = 0x003F2E04;   // (MM*)
-static const u32 FN_SET_FLAGS_B   = 0x003F4918;   // (MM*, u32)
-static const u32 FN_SET_DIR       = 0x003F11FC;   // (MM*, u8 dir 0..7)
-static const u32 FN_SET_FLAGS4    = 0x003F1324;   // (MM*, u32) MM+4 |= f  (MoveModel_SetFlags4)
-static const u32 FN_CLR_FLAGS4    = 0x003F1620;   // (MM*, u32) MM+4 &= ~f
+static u32 FN_ADD_MODEL_RES = 0x003F5830;   // MM*(MMM*, const u16 hdr[24], u16 zone, DressUp*)
+static u32 FN_REG_RESIDENT  = 0x003F60FC;   // (MMM*, MM*)
+static u32 FN_DEL_MODEL     = 0x003F6C70;   // (MMM*, MM*)
+static u32 FN_GET_BY_OBJID  = 0x004E3674;   // MM*(MMM*, u16)
+static u32 FN_GET_DRAWMODEL = 0x004E3D94;   // dm*(MM*)
+static u32 FN_SET_TRANSFORM = 0x003F2354;   // (MM*, PosObj*)
+static u32 FN_COMMIT_PREV   = 0x003F2E04;   // (MM*)
+static u32 FN_SET_FLAGS_B   = 0x003F4918;   // (MM*, u32)
+static u32 FN_SET_DIR       = 0x003F11FC;   // (MM*, u8 dir 0..7)
+static u32 FN_SET_FLAGS4    = 0x003F1324;   // (MM*, u32) MM+4 |= f  (MoveModel_SetFlags4)
+static u32 FN_CLR_FLAGS4    = 0x003F1620;   // (MM*, u32) MM+4 &= ~f
 static const u32 MM_FLAG_HIDDEN   = 4;            // el juego no lo dibuja (sigue chocando): Native_MdlSetVisible lo usa
-static const u32 FN_SET_ACTION    = 0x003FAE50;   // (MM*, u16 code < 0x104, u8 dir 0..7 / 9)
-static const u32 FN_ACTION_END    = 0x004E3FD0;   // bool(MM*)
+static u32 FN_SET_ACTION    = 0x003FAE50;   // (MM*, u16 code < 0x104, u8 dir 0..7 / 9)
+static u32 FN_ACTION_END    = 0x004E3FD0;   // bool(MM*)
 static const u16 ACT_STAYWALK_8F  = 29, ACT_STAYWALK_4F = 30;   // andar/correr EN EL SITIO (solo animación)
 static const u16 ACT_ICON_EXCLAM  = 56;                         // "!" sobre la cabeza
 static const u16 ACT_STAYJUMP_16F = 32;                         // saltito en el sitio (emotes Feliz / Risa)
@@ -306,7 +307,7 @@ static void OnFrame(u32 gs) {
         DespawnAll(f, f.field && !fmChanged);
         if (!f.free) return;
     }
-    UpdateNatives(f);
+    if (s_natives) UpdateNatives(f);
 }
 
 static u32 GsUpdateHook(u32 gs) {
@@ -330,11 +331,45 @@ static u32 GsUpdateHook(u32 gs) {
     return r;
 }
 
+static bool s_natives = false;                      // Modelle der Freunde: nur wenn JEDE Funktion geprueft ist
+
+// Alpha Saphir: Adressen umrechnen und jede Funktion an ihren ersten Woertern pruefen (0 = Wort nicht pruefen)
+static void ResolveNatives() {
+    struct Row { u32 *addr; const char *name; u32 sig[3]; };
+    static const Row kRows[] = {
+        { &FN_ADD_MODEL_RES, "ADD_MODEL_RES", { 0xE92D41F0, 0xE1A04000, 0xE2847A03 } },
+        { &FN_REG_RESIDENT, "REG_RESIDENT", { 0xE92D0070, 0xE2805B0D, 0xE59FC090 } },
+        { &FN_DEL_MODEL, "DEL_MODEL", { 0xE92D4070, 0xE1A04000, 0xE5912004 } },
+        { &FN_GET_BY_OBJID, "GET_BY_OBJID", { 0xE59F2084, 0xE92D0070, 0xE19230B0 } },
+        { &FN_GET_DRAWMODEL, "GET_DRAWMODEL", { 0xE5902008, 0xE3A01002, 0xE1D11002 } },
+        { &FN_SET_TRANSFORM, "SET_TRANSFORM", { 0xE92D4010, 0xE1A04000, 0xE28000BC } },
+        { &FN_COMMIT_PREV, "COMMIT_PREV", { 0xE28010C4, 0xED904A2F, 0xED905A30 } },
+        { &FN_SET_FLAGS_B, "SET_FLAGS_B", { 0xE5902008, 0xE1811002, 0xE5801008 } },
+        { &FN_SET_DIR, "SET_DIR", { 0xE92D0030, 0xE5903004, 0xE1A04001 } },
+        { &FN_SET_FLAGS4, "SET_FLAGS4", { 0xE92D4070, 0xE1A05000, 0xE59F602C } },
+        { &FN_CLR_FLAGS4, "CLR_FLAGS4", { 0xE92D4070, 0xE1A05000, 0xE59F602C } },
+        { &FN_SET_ACTION, "SET_ACTION", { 0xE92D4070, 0xE1A04000, 0xE5D009F8 } },
+        { &FN_ACTION_END, "ACTION_END", { 0xE2800B02, 0xE28000FC, 0x00000000 } },
+    };
+    int shift = GameAddr::Shift();
+    s_natives = shift >= 0;
+    if (shift < 0) { Log::Write("nativo: unbekannte Spielversion, Freunde ohne Spielmodell"); return; }
+    for (const Row &r : kRows) {
+        *r.addr -= (u32)shift;
+        if (!GameAddr::Match(*r.addr, r.sig, r.sig[2] ? 3 : 2)) {
+            s_natives = false;
+            Log::Write("nativo: %s passt nicht (0x%08lX)", r.name, (unsigned long)*r.addr);
+        }
+    }
+    Log::Write("nativo: %s, Funktionen %s", shift ? "Alpha Saphir" : "Omega Rubin", s_natives ? "geprueft" : "AUS");
+}
+
 bool Install() {
     if (s_installed) return s_buildOk;
     s_installed = true;
     s_buildOk = BuildCheck();
     if (!s_buildOk) { s_status = "Juego distinto"; Log::Write("nativo: build distinta, funciones nativas desactivadas"); return false; }
+    ResolveNatives();
     s_hook.InitializeForMitm(FN_GS_UPDATE, (u32)GsUpdateHook);
     HookResult r = s_hook.Enable();
     if (r != HookResult::Success) { s_buildOk = false; s_status = "No se pudo activar"; Log::Write("nativo: gancho fallo (%d)", (int)r); return false; }

@@ -22,6 +22,7 @@
 #pragma once
 #include <3ds.h>
 #include "Math3D.hpp"
+#include "GameAddr.hpp"
 
 namespace Game {
 
@@ -54,7 +55,7 @@ struct LocalState {
 // (tabla de vtables de eventos de las notas de investigación: 0x27107800 - 0x27000000)
 static const u32 DLLFIELD_LIT_ADDR  = 0x0019C354;   // literal del stub -> DllField + 0x8EE38 (0x50DDA8 = sin cargar)
 static const u32 DLLFIELD_LIT_OFF   = 0x0008EE38;
-static const u32 DLLFIELD_UNLOADED  = 0x0050DDA8;
+#define DLLFIELD_UNLOADED GameAddr::RoUnresolved()
 static const u32 VT_SHORTCUT_OFF    = 0x00107800;
 // v16.5: menú X = evento EventSubScreen::EventFieldMenu (vtable fija de code.bin, KB §8.2 y §13.9)
 static const u32 VT_FIELDMENU       = 0x005DED7C;
