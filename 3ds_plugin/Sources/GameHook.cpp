@@ -47,6 +47,7 @@ static const int MAX_NATIVE = 6;                   // como mucho 6 modelos añad
 static const int FREE_MARGIN = 4;                  // deja siempre 4 huecos libres de los 32 (el juego puede necesitarlos)
 
 static bool  s_installed = false, s_buildOk = false;
+static bool s_natives = false;                      // Modelle der Freunde: nur wenn JEDE Funktion geprueft ist
 static const char *s_status = "Apagadas";
 static Hook  s_hook;
 static Mutex s_mutex;
@@ -331,7 +332,6 @@ static u32 GsUpdateHook(u32 gs) {
     return r;
 }
 
-static bool s_natives = false;                      // Modelle der Freunde: nur wenn JEDE Funktion geprueft ist
 
 // Alpha Saphir: Adressen umrechnen und jede Funktion an ihren ersten Woertern pruefen (0 = Wort nicht pruefen)
 static void ResolveNatives() {
