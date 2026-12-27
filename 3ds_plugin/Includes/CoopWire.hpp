@@ -16,7 +16,7 @@ static const int POKE_SIZE = 0xE8 + 0x1C;       // gespeicherte Daten + errechne
 static const int MOVES = 4;
 enum Pos : uint8_t { POS_HOST = 0, POS_FOE1 = 1, POS_GUEST = 2, POS_FOE2 = 3 };   // Plaetze im Doppelkampf
 
-enum Blob : uint8_t { B_NONE = 0, B_TEAM, B_ASK, B_CHOICE, B_OVER, B_COUNT };
+enum Blob : uint8_t { B_NONE = 0, B_TEAM, B_ASK, B_CHOICE, B_OVER, B_RESULT, B_COUNT };
 
 #pragma pack(push, 1)
 struct Team {                                   // Gast -> Host, nach dem Ja
@@ -37,6 +37,16 @@ struct Ask {                                    // Host -> Gast: du bist dran
 };
 struct Choice { uint8_t id, move, target; };    // move ab SWAP: wechseln zu Teamplatz move - SWAP; target 0xFF = keins gewaehlt
 struct Over   { uint8_t id; };
+struct ResultMon {                              // was der Kampf mit einem Pokemon des Gastes gemacht hat
+    uint32_t key;                               // Verschluesselungszahl des Pokemon (bleibt immer gleich): daran erkennt er es
+    uint32_t exp;                               // gewonnene EP
+    uint8_t  ev[6];                             // gewonnene Fleisspunkte: KP, Ang, Vert, SpA, SpV, Init
+    uint16_t hp, hpMax;
+    uint8_t  sick;
+    uint16_t move[MOVES];
+    uint8_t  pp[MOVES];
+};
+struct Outcome { uint8_t count; ResultMon mon[TEAM_MAX]; };   // Host -> Gast, am Ende des Kampfs
 #pragma pack(pop)
 
 static const uint8_t MOVE_OK = 0x80, NO_TARGET = 0xFF, SWAP = 0x10;
@@ -49,6 +59,7 @@ inline int BlobSize(uint8_t kind) {
         case B_ASK:    return (int)sizeof(Ask);
         case B_CHOICE: return (int)sizeof(Choice);
         case B_OVER:   return (int)sizeof(Over);
+        case B_RESULT: return (int)sizeof(Outcome);
         default:       return 0;
     }
 }

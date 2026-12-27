@@ -18,6 +18,7 @@ void Tick(u64 now, bool canJoin);                         // Netz-Thread
 // dann Warp(gs). free = Spieler laeuft frei herum und kein Ereignis ist aktiv.
 bool GameFrame(bool free, u16 zone, u64 now);
 void Warp(u32 gs);
+void ApplyResult(u32 gs);                                 // Spiel-Thread, nur wenn der Spieler frei herumlaeuft
 void FightFrame(u32 gs);                                  // Spiel-Thread, jedes Bild (auch im Kampf)
 bool Draw(const CTRPluginFramework::Screen &top, u64 now); // oberer Bildschirm; liest auch die Tasten
 

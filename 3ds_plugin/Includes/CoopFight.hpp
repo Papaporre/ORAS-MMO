@@ -27,6 +27,10 @@ void HookBattleModule();                                     // Spiel-Thread, je
 void OnChoice(const Coop::Choice &c);                        // Netz-Thread
 bool Choosing(int &secondsLeft);                             // Host: der Mitspieler waehlt gerade
 
+// Gast, Spiel-Thread: Ergebnis des Kampfs auf das eigene Team anwenden (EP, Fleisspunkte, Level, neue Attacken, KP, AP, Status)
+struct Gain { u16 species, learned, missed; u32 exp; u8 from, to, hp; };   // learned/missed: Attacke, 0 = keine
+int  Apply(u32 gs, const Coop::Outcome &r, Gain *out, bool &healed);        // Anzahl der Eintraege in out (hoechstens TEAM_MAX)
+
 } // namespace CoopFight
 
 // Von Coop.cpp

@@ -84,6 +84,12 @@ static bool     s_fightOk = false;
 static Picker   s_pick;                            // Gast: Auswahlfenster
 static bool     s_guestFight = false;              // Gast: Kampf laeuft beim Host
 static u64      s_pickUntil = 0, s_guestSince = 0;
+static Outcome  s_result;                          // Gast: Endstand, wartet auf den naechsten freien Moment
+static bool     s_haveResult = false;
+static CoopFight::Gain s_gains[TEAM_MAX];
+static int      s_nGains = 0;
+static bool     s_healed = false;
+static u64      s_gainsAt = 0;
 static u32      s_fightEv = 0;
 static u32      s_doneEv = 0;                      // dieser Kampf ist schon vorbereitet
 
@@ -123,6 +129,10 @@ static void OnBlob(u8 id, u8 kind, const u8 *d, u64 now) {   // mit Lock
         s_pick.Start(a);
         s_pickUntil = now + a.seconds * 1000u;
         Log::Write("koop: du bist dran (#%u, Pokemon %u)", (unsigned)a.id, (unsigned)a.species);
+    } else if (kind == B_RESULT) {
+        memcpy(&s_result, d, sizeof(s_result));
+        s_haveResult = s_result.count >= 1 && s_result.count <= TEAM_MAX;
+        Log::Write("koop: Endstand von J%u: %u Pokemon", (unsigned)id, (unsigned)s_result.count);
     } else if (kind == B_OVER) {
         s_pick.Stop();
         if (((const Over *)d)->id == 0) { if (s_guestFight) Toast("Der Kampf ist vorbei", "", "L lange halten: zurueck"); s_guestFight = false; }
@@ -214,6 +224,23 @@ void FightFrame(u32 gs) {
     t.female = App::LocalModelId() == MMO_MODEL_MAY;
     bool ok = SendBlob(B_TEAM, &t);
     Log::Write("koop: eigenes Team geschickt (%u Pokemon, %s)", (unsigned)t.count, ok ? "ok" : "FEHLER");
+}
+
+void ApplyResult(u32 gs) {
+    static Outcome r;
+    {
+        Lock l(s_mutex);
+        if (!s_haveResult) return;
+        s_haveResult = false;
+        r = s_result;
+    }
+    static CoopFight::Gain g[TEAM_MAX];
+    bool healed = false;
+    int n = CoopFight::Apply(gs, r, g, healed);
+    if (n < 0) { Lock l(s_mutex); s_haveResult = true; return; }            // Team gerade nicht lesbar: naechstes Bild
+    Lock l(s_mutex);
+    memcpy(s_gains, g, sizeof(s_gains));
+    s_nGains = n; s_healed = healed; s_gainsAt = osGetTime();
 }
 
 bool GameFrame(bool free, u16 zone, u64 now) {
@@ -337,7 +364,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 4 (Wechseln), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 5 (EP und KP), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
@@ -505,6 +532,29 @@ static void DrawPick(const Screen &s, const Picker &p, int left) {
     Label(s, aim ? "Welches Ziel?   A: los   B: zurueck" : p.CanSwap() ? "Dein Zug!   A: Attacke   X: wechseln" : "Dein Zug!   Steuerkreuz + A", 12, 214, line);
 }
 
+// Nach dem Kampf, 8 Sekunden: was das eigene Team bekommen hat
+static void DrawGains(const Screen &s, const CoopFight::Gain *g, int n, bool healed) {
+    char t[80];
+    int h = 26 + n * 36 + (healed ? 18 : 0);
+    s.DrawRect(30, 28, 340, (u32)h, Color(8, 32, 52), true);
+    s.DrawRect(30, 28, 340, (u32)h, Color(244, 213, 141), false);
+    Label(s, "Dein Team nach dem Kampf", 40, 31, Color(244, 213, 141));
+    int y = 50;
+    for (int i = 0; i < n; i++, y += 36) {
+        if (g[i].to > g[i].from) snprintf(t, sizeof(t), "%s  +%lu EP   Level %u!", MonName(g[i].species), (unsigned long)g[i].exp, (unsigned)g[i].to);
+        else snprintf(t, sizeof(t), "%s  +%lu EP   Lv.%u", MonName(g[i].species), (unsigned long)g[i].exp, (unsigned)g[i].to);
+        Label(s, t, 40, y, g[i].to > g[i].from ? Color(88, 208, 112) : Color::White);
+        u16 w = g[i].learned ? g[i].learned : g[i].missed;
+        const char *name = w ? GameText::Move(w) : nullptr;
+        if (g[i].learned) snprintf(t, sizeof(t), "Neue Attacke: %s", name ? name : "?");
+        else if (g[i].missed) snprintf(t, sizeof(t), "Kein Platz fuer: %s", name ? name : "?");
+        else t[0] = 0;
+        if (t[0]) Label(s, t, 52, y + 17, Color(200, 214, 226));
+        else Bar(s, 52, y + 22, 160, g[i].hp);
+    }
+    if (healed) Label(s, "Alle besiegt: dein Team wurde geheilt", 40, y, Color(255, 122, 89));
+}
+
 bool Draw(const Screen &top, u64 now) {
     static u32 prev = 0;
     static u64 bSince = 0;
@@ -535,6 +585,17 @@ bool Draw(const Screen &top, u64 now) {
         if (pick) { view = s_pick; left = s_pickUntil > now ? (int)((s_pickUntil - now) / 1000) : 0; }
     }
     if (pick) { DrawPick(top, view, left); return true; }
+    {
+        static CoopFight::Gain g[TEAM_MAX];
+        int n = 0;
+        bool healed = false;
+        {
+            Lock l(s_mutex);
+            if (s_nGains && now - s_gainsAt < 8000) { n = s_nGains; healed = s_healed; memcpy(g, s_gains, sizeof(g)); }
+            else s_nGains = 0;
+        }
+        if (n) { DrawGains(top, g, n, healed); return true; }
+    }
 
     char a[64] = "", b[64] = "";
     Color edge(244, 213, 141);

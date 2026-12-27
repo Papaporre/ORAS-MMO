@@ -317,6 +317,7 @@ static u32 GsUpdateHook(u32 gs) {
     {
         Frame c;
         bool ok = ReadFrame(gs, c);
+        if (ok && c.free && !c.evVt) Coop::ApplyResult(gs);
         if (Coop::GameFrame(ok && c.free && !c.evVt, ok && c.field ? c.zone : 0xFFFF, osGetTime())) {
             DespawnAll(c, true);
             Coop::Warp(gs);
