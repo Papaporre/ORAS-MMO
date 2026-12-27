@@ -40,7 +40,7 @@ static Hook  s_hook;
 static bool  s_on = false;
 static volatile bool s_canJoin = false;
 static char  s_partnerName[16] = "", s_fromName[16] = "";
-static char  s_toast[48] = "";
+static char  s_toast[48] = "", s_toast2[48] = "";
 static u64   s_toastAt = 0;
 static u64   s_waitFrom = 0, s_ackAt = 0;         // Host: wartet seit / letzte Bestaetigung des Partners
 static u8    s_ack = 0;
@@ -56,6 +56,13 @@ static Trip  s_trip = T_NONE;
 static u32   s_mapChange = 0;                      // gefundene Adresse (Omega Rubin liegt 8 Bytes weiter hinten)
 static bool  s_tripHome = false, s_warpOk = false;
 static u64   s_tripAt = 0;
+// Als Gast beim Host: Trainer in der Naehe entdecken einen nicht (sonst zieht der eigene, noch unbesiegte Trainer den
+// Gast sofort in einen Kampf). Endet mit dem Rueckweg, beim Verlassen der Karte oder HIDE_DIST vom Ankunftsort entfernt.
+static const u32   FN_IS_TRAINER = 0x004DC19C;     // bool(MM*): nur vom Blickfeld-Test benutzt (DllField 0x210D8)
+static const float HIDE_DIST = 10 * 18.f;
+static Hook  s_eyeHook;
+static volatile bool s_hide = false;
+static bool  s_eyeOn = false;
 static u8    s_tripHost = 0;
 
 static Spot Here() {
@@ -65,7 +72,8 @@ static Spot Here() {
 }
 static bool OnFoot(const Game::LocalState &st) { return st.ride == 0 && st.moveState <= MOVE_RUN; }
 
-static void Toast(const char *fmt, const char *name) {
+static void Toast(const char *fmt, const char *name, const char *second = "") {
+    snprintf(s_toast2, sizeof(s_toast2), "%s", second);
     char t[64];
     snprintf(t, sizeof(t), fmt, name);
     App::AsciiFold(t, s_toast, sizeof(s_toast));
@@ -114,8 +122,8 @@ static const char *StepText(char c) {
 // Mit Lock aufrufen
 static void EndTrip() { s_trip = T_NONE; }
 static void Arrive(u64 now, u8 &tell) {
-    if (!s_tripHome) { s_logic.Arrived(now); tell = s_tripHost; Toast("Du bist da! L lange halten: zurueck", ""); }
-    else { s_home.ok = false; Toast("Wieder zurueck", ""); }
+    if (!s_tripHome) { s_logic.Arrived(now); tell = s_tripHost; Toast(s_eyeOn ? "Du bist da! Trainer sehen dich hier nicht" : "Du bist da!", "", "L lange halten: zurueck"); }
+    else { s_home.ok = false; s_hide = false; Toast("Wieder zurueck", ""); }
     Log::Write("koop: Teleport angekommen (%lu ms)", (unsigned long)(now - s_tripAt));
     EndTrip();
 }
@@ -126,6 +134,13 @@ bool GameFrame(bool free, u16 zone, u64 now) {
     bool warp = false;
     {
         Lock l(s_mutex);
+        if (s_hide && s_trip == T_NONE && free) {
+            Spot h = Here();
+            if (h.ok && (h.zone != s_target.zone || std::fabs(h.x - s_target.x) + std::fabs(h.y - s_target.y) > HIDE_DIST)) {
+                s_hide = false;
+                Log::Write("koop: Trainer sehen dich wieder");
+            }
+        }
         if (s_trip == T_READY) {
             static int still = 0;
             Game::LocalState st = Game::Snapshot();
@@ -147,7 +162,7 @@ void Warp(u32 gs) {
     {
         Lock l(s_mutex);
         t = s_target;
-        if (!s_tripHome) s_home = Here();
+        if (!s_tripHome) { s_home = Here(); s_hide = true; }
         s_trip = T_GOING;
         s_tripAt = osGetTime();
     }
@@ -163,6 +178,11 @@ static bool TrainerBattleNotStarted(u32 ev) {
     if (*(volatile u32 *)(ev + 0x18) != 0) return false;                       // Zustand: schon begonnen
     u32 setup = *(volatile u32 *)(ev + 0x20);
     return setup && Process::CheckAddress(setup, MEMPERM_READ) && *(volatile u8 *)setup == 1;   // 0 wild, 1 Trainer
+}
+
+static u32 IsTrainerHook(u32 mm) {
+    if (s_hide) return 0;
+    return HookContext::GetCurrent().OriginalFunction<u32>(mm);
 }
 
 static u32 BattleUpdateHook(u32 ev, u32 gs) {
@@ -208,6 +228,13 @@ bool Install() {
     s_mapChange = GameAddr::Find(FN_MAP_CHANGE, kMap, 4);
     s_warpOk = s_on && s_mapChange != 0;
     Log::Write("koop: Teleport %s (0x%08lX)", s_warpOk ? "bereit" : "aus", (unsigned long)s_mapChange);
+    static const u32 kEye[4] = { 0xE1D011B4, 0xE3510002, 0x13510014, 0x0A00001B };   // ldrh r1,[r0,#0x14] / cmp #2 / cmpne #0x14 / beq
+    u32 eye = s_warpOk ? GameAddr::Find(FN_IS_TRAINER, kEye, 4) : 0;
+    if (eye) {
+        s_eyeHook.InitializeForMitm(eye, (u32)IsTrainerHook);
+        s_eyeOn = s_eyeHook.Enable() == HookResult::Success;
+    }
+    Log::Write("koop: Trainer-Blickfeld %s (0x%08lX)", s_eyeOn ? "ok" : "aus", (unsigned long)eye);
     return s_on;
 }
 
@@ -350,7 +377,7 @@ bool Draw(const Screen &top, u64 now) {
             } else lSince = 0;
         }
         if (!a[0] && s_toast[0]) {
-            if (now - s_toastAt < 3500) snprintf(a, sizeof(a), "%s", s_toast);
+            if (now - s_toastAt < (s_toast2[0] ? 5000 : 3500)) { snprintf(a, sizeof(a), "%s", s_toast); snprintf(b, sizeof(b), "%s", s_toast2); }
             else s_toast[0] = 0;
         }
     }
