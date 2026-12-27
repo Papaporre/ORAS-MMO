@@ -24,7 +24,7 @@ void Evolve(u32 gs);
 // Gast, ebenso: true = der Kampf des Hosts ist da und kann beginnen: erst eigene Modelle weg, dann Watch
 bool WatchFrame(u64 now);
 void Watch(u32 gs);
-void ShareFrame(u32 gm, u32 mmm, bool free, u64 now);     // Spiel-Thread, auf der Karte: besiegte Trainer abgleichen
+void ShareFrame(u32 gs, u32 gm, u32 mmm, bool free, u64 now);   // Spiel-Thread, auf der Karte: besiegte Trainer und Arenasiege
 void FightFrame(u32 gs);                                  // Spiel-Thread, jedes Bild (auch im Kampf)
 bool Draw(const CTRPluginFramework::Screen &top, u64 now); // oberer Bildschirm; liest auch die Tasten
 bool DrawBottom(const CTRPluginFramework::Screen &bottom); // Auswahl des Gastes, waehrend oben das Kampfbild laeuft

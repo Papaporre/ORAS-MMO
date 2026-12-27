@@ -128,6 +128,13 @@ bool ReadTeam(u32 gs, Team &t) {
     return t.count > 0;
 }
 
+void Species(u32 gs, u16 out[6]) {
+    memset(out, 0, 12);
+    u32 own = s_ok ? OwnParty(gs) : 0;
+    for (int i = 0, n = 0; own && i < Count(own); i++)
+        if (!((F2)fPkEgg)(Mon(own, i), 2)) out[n++] = (u16)((F1)fSpecies)(R32(Mon(own, i) + 0xC));
+}
+
 static u8 Percent(u32 hp, u32 max) { return !hp || !max ? 0 : hp >= max ? 100 : (u8)(hp * 100 / max ? hp * 100 / max : 1); }
 static u32 MoveAt(u32 acc, int i) { return ((F2)fMove)(acc, (u32)i) & 0xFFFF; }
 

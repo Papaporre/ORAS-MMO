@@ -6,7 +6,7 @@ using namespace Coop;
 struct S { uint8_t b[TRAINER_BYTES]; S() { memset(b, 0, sizeof(b)); } S &on(int t) { b[t >> 3] |= 1 << (t & 7); return *this; } };
 static bool has(const Beaten &b, int t) { return b.bits[t >> 3] >> (t & 7) & 1; }
 int main() {
-    CHECK(TRAINER_BYTES == 123 && sizeof(Beaten) == 124);
+    CHECK(TRAINER_BYTES == 123 && sizeof(Beaten) == 125);
     CHECK(TrainerOf(2999) == -1 && TrainerOf(3000) == 0 && TrainerOf(3979) == 979 && TrainerOf(3980) == -1 && TrainerOf(5000) == 0 && TrainerOf(5979) == 979 && TrainerOf(5980) == -1 && TrainerOf(0xFFFF) == -1);
     TrainerShare host, gast; Beaten m;
     S h; h.on(5).on(300); S g; for (int i = 600; i < 700; i++) g.on(i);   // Gast hat eigenen Vorsprung

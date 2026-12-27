@@ -5,6 +5,7 @@
  * besiegt hat: sonst uebernaehme der Host den ganzen Vorsprung eines aelteren Spielstands. Es wird nie etwas zurueckgenommen.
  * Eingetragen wird erst, wenn der Trainer als normaler Trainer auf der Karte steht (GameHook/Coop.cpp). Arenaleiter und
  * Kaempfe der Handlung bleiben so aussen vor; "besiegt" ohne den Rest ihrer Szene koennte das Spiel blockieren.
+ * Arenaleiter: siehe CoopStory.hpp.
  * Test auf dem PC: g++ -std=gnu++11 -I3ds_plugin/Includes tools/test_coop_share.cpp
  */
 #pragma once
@@ -16,7 +17,7 @@ namespace Coop {
 static const int TRAINERS = 0x3D4, TRAINER_BYTES = (TRAINERS + 7) / 8;
 
 #pragma pack(push, 1)
-struct Beaten { uint8_t full; uint8_t bits[TRAINER_BYTES]; };
+struct Beaten { uint8_t full, badges; uint8_t bits[TRAINER_BYTES]; };   // badges: eigene Orden, dazu CoopStory.hpp
 #pragma pack(pop)
 
 // Skript-Nummer einer Figur -> Trainer. 3000 + n, der zweite eines Paares 5000 + n. -1 = keiner
@@ -42,7 +43,7 @@ public:
         known = true;
         return true;
     }
-    void Make(bool host, Beaten &b) const { b.full = host; memcpy(b.bits, host ? last : won, TRAINER_BYTES); }
+    void Make(bool host, Beaten &b) const { b.full = host; b.badges = 0; memcpy(b.bits, host ? last : won, TRAINER_BYTES); }
     // Rueckgabe: wie viele fuer mich neu sind
     int Take(const Beaten &b) {
         int n = 0;

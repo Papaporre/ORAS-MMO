@@ -17,6 +17,7 @@ namespace CoopFight {
 enum Built { UNCHANGED = 0, DOUBLE, PARTNER };
 
 bool Resolve();                                              // einmal beim Start; false = Spielversion passt nicht
+void Species(u32 gs, u16 out[6]);                            // Spiel-Thread: Arten im eigenen Team ohne Eier, Rest 0
 bool ReadTeam(u32 gs, Coop::Team &t);                        // Spiel-Thread: die ersten 3 kampffaehigen Pokemon
 Built Build(u32 ev, u32 gs, const Coop::Team *team, const char *name);   // Spiel-Thread, Kampf-Zustand 0
 

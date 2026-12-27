@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "CoopShare.hpp"
+#include "CoopStory.hpp"
 
 namespace Coop {
 
@@ -19,7 +20,8 @@ static const int MOVES = 4;
 enum Pos : uint8_t { POS_HOST = 0, POS_FOE1 = 1, POS_GUEST = 2, POS_FOE2 = 3 };   // Plaetze im Doppelkampf
 
 enum Blob : uint8_t { B_NONE = 0, B_TEAM, B_ASK, B_CHOICE, B_OVER, B_RESULT, B_BEATEN,
-                      B_FIGHT, B_MON, B_SEED, B_RECORD, B_TAUGHT, B_ACTION, B_COUNT };   // ab B_FIGHT: gemeinsames Kampfbild
+                      B_FIGHT, B_MON, B_SEED, B_RECORD, B_TAUGHT, B_ACTION,   // ab B_FIGHT: gemeinsames Kampfbild
+                      B_STORY, B_STORYACK, B_COUNT };                         // Arenasieg
 
 #pragma pack(push, 1)
 struct Team {                                   // Gast -> Host, nach dem Ja
@@ -96,10 +98,12 @@ inline int BlobSize(uint8_t kind) {
         case B_RECORD: return (int)sizeof(Record);
         case B_TAUGHT: return (int)sizeof(Taught);
         case B_ACTION: return (int)sizeof(Action);
+        case B_STORY:  return (int)sizeof(StoryWin);
+        case B_STORYACK: return (int)sizeof(StoryAck);
         default:       return 0;
     }
 }
-static const int BLOB_MAX = (int)sizeof(Team);
+static const int BLOB_MAX = (int)(sizeof(StoryWin) > sizeof(Team) ? sizeof(StoryWin) : sizeof(Team));
 
 inline uint32_t Crc32(const uint8_t *p, int n) {
     uint32_t c = 0xFFFFFFFFu;
