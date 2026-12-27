@@ -13,8 +13,9 @@ int main() {
     Team t; for (size_t i = 0; i < sizeof(t); i++) ((uint8_t *)&t)[i] = (uint8_t)(i * 7 + 3);
     CHECK(s.Put(B_TEAM, &t));
     CHECK(s.Pending() == 29);
-    CHECK(!s.Put(B_TEAM, &t));                                  // passt nicht mehr: nichts halb einreihen
-    CHECK(s.Pending() == 29);
+    for (int i = 0; i < 5; i++) CHECK(s.Put(B_TEAM, &t));
+    CHECK(s.Pending() == 174 && !s.Put(B_TEAM, &t));            // passt nicht mehr: nichts halb einreihen
+    CHECK(s.Pending() == 174);
     Choice c = { 9, 2, 3 }; CHECK(s.Put(B_CHOICE, &c));
     int got = 0;
     while (s.Next(f)) {
@@ -28,6 +29,25 @@ int main() {
     s.Put(B_TEAM, &t); n = 0; while (s.Next(f)) { if (n++ == 5) continue; CHECK(r.Feed(f) == B_NONE); }
     s.Put(B_TEAM, &t); bool ok = false; while (s.Next(f)) ok = r.Feed(f) == B_TEAM; CHECK(ok);   // danach geht es wieder
     for (int i = 0; i < 200000; i++) { for (int j = 0; j < FRAG; j++) f[j] = (uint8_t)rand(); r.Feed(f); }
+
+    // Ein ganzer Kampf fuer das Kampfbild passt in die Warteschlange
+    FightHead fh; memset(&fh, 1, sizeof(fh)); FightMon fm; for (size_t i = 0; i < sizeof(fm); i++) ((uint8_t *)&fm)[i] = (uint8_t)(i * 3);
+    CHECK(s.Put(B_FIGHT, &fh)); for (int i = 0; i < 9; i++) CHECK(s.Put(B_MON, &fm));
+    n = 0; while (s.Next(f)) if (r.Feed(f) == B_MON) { n++; CHECK(!memcmp(r.Data(), &fm, sizeof(fm))); }
+    CHECK(n == 9);
+    // Aufzeichnung: erst weiter, wenn der Satz mit dem eigenen Teilnehmer ganz da ist
+    for (int k = 0; k < 100000; k++) {
+        uint8_t d[200]; uint32_t len = 0, end = 0; bool hit = false; uint8_t who = (uint8_t)(rand() & 3);
+        for (int q = 0; q < 4; q++) {
+            if (rand() % 3 == 0) { d[len++] = 0x20; continue; }
+            int m = rand() % 15 + 1, cnt = 0; for (int i = 0; i < 4; i++) cnt += m >> i & 1;
+            d[len++] = (uint8_t)(0x90 | cnt); bool mine = false;
+            for (int i = 0; i < 4; i++) if (m >> i & 1) { int c4 = rand() % 3; d[len++] = (uint8_t)(i << 5 | c4); for (int j = 0; j < c4 * 4; j++) d[len++] = (uint8_t)rand(); mine |= i == who; }
+            if (mine && !hit) { hit = true; end = len; }
+        }
+        uint32_t cut = (uint32_t)rand() % (len + 1);
+        CHECK(RecordReady(d, 0, cut, who) == (hit && end <= cut));
+    }
 
     // Auswahl
     Ask a; memset(&a, 0, sizeof(a)); a.id = 7;

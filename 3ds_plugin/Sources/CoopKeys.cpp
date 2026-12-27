@@ -15,11 +15,13 @@ static const Dev kDev[N] = {                                  // Eintrag 3 der T
     { 0x005DD65C + 0xC, 6, { 0xE5902008, 0xE1D220B0, 0xE1C120B0, 0xE5902008 }, "Touchscreen" },
 };
 static ReadFn s_orig[N];
-static volatile bool s_locked = false;
+static volatile bool s_locked = false, s_pulse = false;
+static const u8 GAME_A = 0x10;                                // so nennt das Spiel den Knopf A
 
 template <int I> static void Read(u32 self, u8 *out) {
     s_orig[I](self, out);
     if (s_locked) for (int i = 0; i < kDev[I].size; i++) out[i] = 0;
+    if (I == 0 && s_pulse && osGetTime() % 1200 < 120) out[0] |= GAME_A;
 }
 static const ReadFn kMine[N] = { Read<0>, Read<1>, Read<2>, Read<3> };
 
@@ -41,5 +43,6 @@ bool Install() {
 
 void Set(bool locked) { s_locked = locked; }
 bool Locked() { return s_locked; }
+void Pulse(bool on) { s_pulse = on; }
 
 } // namespace CoopKeys

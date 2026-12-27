@@ -2,6 +2,7 @@
 #include "CoopLogic.hpp"
 #include "CoopWire.hpp"
 #include "CoopFight.hpp"
+#include "CoopMirror.hpp"
 #include "CoopKeys.hpp"
 #include "GameText.hpp"
 #include "App.hpp"
@@ -81,6 +82,7 @@ static u8       s_blobTo = 0, s_inFrom = 0;
 static Team     s_team;                            // Host: Team des Mitspielers
 static bool     s_haveTeam = false, s_joined = false;
 static u64      s_teamWait = 0;
+static Team     s_ownTeam;                         // Gast: das geschickte Team, auch fuer das Kampfbild
 static volatile bool s_giveTeam = false;           // Gast: Team beim naechsten Bild einlesen und schicken
 static bool     s_fightOk = false;
 static Picker   s_pick;                            // Gast: Auswahlfenster
@@ -121,7 +123,9 @@ bool FighterHere() {
     return s_blobTo && App::IsConnected() && MMO::g_players.GetName(s_blobTo, n, sizeof(n));
 }
 static void PumpBlobs() {                          // Netz-Thread, je Durchlauf wenige Pakete (die Warteschlange fasst 16)
-    for (int i = 0; i < 5; i++) {
+    int most;
+    { Lock l(s_mutex); most = s_out.Pending() > 60 ? 2 : s_out.Pending() > 30 ? 3 : 5; }     // der Relay nimmt 120 Pakete je Sekunde
+    for (int i = 0; i < most; i++) {
         u8 f[FRAG], to;
         {
             Lock l(s_mutex);
@@ -240,9 +244,12 @@ static void OnBlob(u8 id, u8 kind, const u8 *d, u64 now) {   // mit Lock
         memcpy(&s_result, d, sizeof(s_result));
         s_haveResult = s_result.count >= 1 && s_result.count <= TEAM_MAX;
         Log::Write("koop: Endstand von J%u: %u Pokemon", (unsigned)id, (unsigned)s_result.count);
+    } else if (kind >= B_FIGHT) {
+        if (id == s_blobTo) { if (kind == B_FIGHT) { s_guestFight = true; s_guestSince = now; } CoopMirror::OnBlob(kind, d); }
     } else if (kind == B_OVER) {
         s_pick.Stop();
-        if (((const Over *)d)->id == 0) { if (s_guestFight) Toast("Der Kampf ist vorbei", "", "L lange halten: zurueck"); s_guestFight = false; }
+        if (((const Over *)d)->id == 0) CoopMirror::HostDone();
+        if (((const Over *)d)->id == 0) { if (s_guestFight && !CoopMirror::Active()) Toast("Der Kampf ist vorbei", "", "L lange halten: zurueck"); s_guestFight = false; }
     }
 }
 
@@ -309,11 +316,14 @@ static void Arrive(u64 now, u8 &tell) {
     EndTrip();
 }
 
+// Laeuft das Kampfbild, erscheint die Auswahl erst, wenn es bei der Runde angekommen ist (spaetestens 25 s vor Schluss)
+static bool PickShown(u64 now) { return s_pick.State() != Picker::P_OFF && (!CoopMirror::Behind() || s_pickUntil < now + 25000); }
+
 // Solange das Kampffenster offen ist, gehoeren alle Tasten ihm. Danach bleibt die Sperre, bis alles losgelassen ist: sonst
 // gilt das A, mit dem der Gast bestaetigt, im Spiel als neuer Druck und spricht die naechste Figur an.
 static void KeyLock() {
     bool open;
-    { Lock l(s_mutex); open = s_pick.State() != Picker::P_OFF || s_forget.State() != Forget::F_OFF; }
+    { Lock l(s_mutex); open = PickShown(osGetTime()) || s_forget.State() != Forget::F_OFF || CoopMirror::Playing(); }
     bool want = open || (CoopKeys::Locked() && (Controller::GetKeysDown() != 0 || Touch::IsDown()));
     if (want != CoopKeys::Locked()) {
         CoopKeys::Set(want);
@@ -324,9 +334,11 @@ static void KeyLock() {
 void FightFrame(u32 gs) {
     KeyLock();
     CoopFight::HookBattleModule();
+    CoopMirror::HostFrame();
+    CoopMirror::GuestFrame();
     if (!s_giveTeam) return;
     s_giveTeam = false;
-    static Team t;                                          // gross: nicht auf den Stapel
+    Team &t = s_ownTeam;
     if (!CoopFight::ReadTeam(gs, t)) { Log::Write("koop: eigenes Team nicht lesbar"); t.count = 0; }
     t.female = App::LocalModelId() == MMO_MODEL_MAY;
     bool ok = SendBlob(B_TEAM, &t);
@@ -383,6 +395,11 @@ bool GrowFrame(u32 gs, u64 now) {
     s_extra.misses = s_extra.grown = 0;
     return false;
 }
+bool WatchFrame(u64 now) { return CoopMirror::WantStart(now); }
+void Watch(u32 gs) {
+    if (!CoopMirror::Start(gs, s_ownTeam)) Toast("Kampfbild geht hier nicht", "", "Du waehlst trotzdem mit");
+}
+
 void Evolve(u32 gs) {
     CoopFight::Ref mons[TEAM_MAX];
     int n;
@@ -454,6 +471,12 @@ static u32 IsTrainerHook(u32 mm) {
 }
 
 static u32 BattleUpdateHook(u32 ev, u32 gs) {
+    if (CoopMirror::IsEvent(ev)) {                          // Gast: das ist der Kampf des Hosts
+        if (CoopMirror::Finish(ev, gs)) return 0x21;        // gibt das Spiel an derselben Stelle auch zurueck
+        u32 r = HookContext::GetCurrent().OriginalFunction<u32>(ev, gs);
+        CoopMirror::After(ev, r == 1);
+        return r;
+    }
     if (ev != s_doneEv && TrainerBattleNotStarted(ev)) {
         char name[16] = "";
         u8 keep, tell = 0;
@@ -498,7 +521,13 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
             b = CoopFight::Build(ev, gs, with ? &t : nullptr, ascii);
             if (b == CoopFight::UNCHANGED && with) b = CoopFight::Build(ev, gs, nullptr, ascii);
         }
-        if (b == CoopFight::PARTNER) { s_fightEv = ev; CoopFight::Begin(ev); }
+        if (b == CoopFight::PARTNER) {
+            s_fightEv = ev;
+            CoopFight::Begin(ev);
+            char ascii[16];
+            App::AsciiFold(name, ascii, sizeof(ascii));
+            CoopMirror::HostSend(ev, s_team, ascii);         // s_team aendert sich erst mit der naechsten Frage
+        }
         Log::Write("koop: Trainerkampf beginnt: %s", b == CoopFight::PARTNER ? "Doppelkampf mit Mitspieler" :
                    b == CoopFight::DOUBLE ? "Doppelkampf allein" : "unveraendert");
     }
@@ -511,13 +540,14 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
         *(volatile u32 *)(ev + 0x27C) &= ~1u;
     } else if (ev == s_fightEv && state >= 5) {
         s_fightEv = 0;
+        CoopMirror::HostEnd();
         CoopFight::End();
     }
     return r;
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 7b (besiegte Trainer teilen, gleicher Bau noetig), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 8a (gemeinsames Kampfbild), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
@@ -538,6 +568,7 @@ bool Install() {
     }
     Log::Write("koop: Trainer-Blickfeld %s (0x%08lX)", s_eyeOn ? "ok" : "aus", (unsigned long)eye);
     s_fightOk = s_on && CoopFight::Resolve();
+    if (s_fightOk) CoopMirror::Resolve();
     CoopKeys::Install();
     return s_on;
 }
@@ -617,7 +648,7 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
     return true;
 }
 
-static void GuestDone() { s_pick.Stop(); s_guestFight = false; }          // mit Lock
+static void GuestDone() { s_pick.Stop(); s_guestFight = false; CoopMirror::Lost(); }          // mit Lock
 void OnLeave(u8 id) { Lock l(s_mutex); if (id >= 1 && id <= MAX_MMO_PLAYERS) s_shareAt[id - 1] = 0; if (id == s_shareTo) { s_shareTo = 0; s_shareOut.Clear(); } s_logic.OnLeave(id); if (id == s_blobTo) { GuestDone(); s_out.Clear(); s_blobTo = 0; } }
 void OnSessionLost() { Lock l(s_mutex); s_shareTo = 0; s_shareOut.Clear(); memset(s_shareAt, 0, sizeof(s_shareAt)); s_logic.OnLost(); GuestDone(); s_out.Clear(); s_blobTo = 0; }
 void Tick(u64 now, bool canJoin) {
@@ -626,7 +657,7 @@ void Tick(u64 now, bool canJoin) {
         Lock l(s_mutex);
         s_logic.Tick(now);
         if (s_pick.State() != Picker::P_OFF && now > s_pickUntil + 3000) s_pick.Stop();      // Host meldet sich nicht mehr
-        if (s_guestFight && now - s_guestSince > 180000) s_guestFight = false;
+        if (s_guestFight && now - s_guestSince > 180000 && !CoopMirror::Active()) s_guestFight = false;
     }
     PumpBlobs();
     PumpShare(now);
@@ -652,47 +683,49 @@ static void Bar(const Screen &s, int x, int y, int w, int pct) {
 }
 static const char *MonName(u16 species) { const char *n = species ? GameText::Species(species) : nullptr; return n ? n : "-"; }
 
-// Fenster des Gastes: oben die vier Pokemon, unten die Attacken. Steuerkreuz + A, B = zurueck
+// Fenster des Gastes: oben die drei anderen Pokemon, unten die Attacken. Steuerkreuz + A, B = zurueck.
+// Mit Kampfbild steht es auf dem unteren Bildschirm (320 breit), damit der Kampf oben frei bleibt.
 static void DrawPick(const Screen &s, const Picker &p, int left) {
     const Ask &a = p.View();
     const Color bg(8, 32, 52), line(244, 213, 141), dim(120, 136, 150), sel(255, 122, 89), box(20, 52, 78);
+    const int W = s.IsTop ? 400 : 320, y0 = s.IsTop ? 60 : 32, third = (W - 24) / 3, half = (W - 24) / 2;
     char t[64];
-    s.DrawRect(4, 60, 392, 176, bg, true);
-    s.DrawRect(4, 60, 392, 176, line, false);
+    s.DrawRect(4, (u32)y0, (u32)(W - 8), 176, bg, true);
+    s.DrawRect(4, (u32)y0, (u32)(W - 8), 176, line, false);
     snprintf(t, sizeof(t), "%s Lv.%u   KP %u/%u", MonName(a.species), (unsigned)a.level, (unsigned)a.hp, (unsigned)a.hpMax);
-    Label(s, t, 12, 63, Color::White);
+    Label(s, t, 12, y0 + 3, Color::White);
     snprintf(t, sizeof(t), "%d s", left);
-    Label(s, t, 388 - Width(t), 63, left <= 10 ? sel : line);
+    Label(s, t, W - 12 - Width(t), y0 + 3, left <= 10 ? sel : line);
     static const u8 order[3] = { POS_FOE1, POS_FOE2, POS_HOST };
     bool aim = p.State() == Picker::P_TARGET;
     for (int i = 0; i < 3; i++) {
-        int pos = order[i], x = 10 + i * 128;
+        int pos = order[i], x = 10 + i * (third + 2);
         bool on = aim && p.Target() == pos, can = !aim || (p.Mask(p.Move()) >> pos & 1);
-        s.DrawRect((u32)x, 84, 124, 34, on ? sel : box, true);
-        s.DrawRect((u32)x, 84, 124, 34, pos == POS_HOST ? Color(88, 208, 112) : line, false);
-        Label(s, MonName(a.mon[pos].species), x + 5, 86, can && a.mon[pos].hp ? Color::White : dim);
-        Bar(s, x + 5, 108, 114, a.mon[pos].hp);
+        s.DrawRect((u32)x, (u32)(y0 + 24), (u32)third, 34, on ? sel : box, true);
+        s.DrawRect((u32)x, (u32)(y0 + 24), (u32)third, 34, pos == POS_HOST ? Color(88, 208, 112) : line, false);
+        Label(s, MonName(a.mon[pos].species), x + 5, y0 + 26, can && a.mon[pos].hp ? Color::White : dim);
+        Bar(s, x + 5, y0 + 48, third - 10, a.mon[pos].hp);
     }
     if (p.State() == Picker::P_SWAP) {
-        Label(s, p.Must() ? "Wen schickst du als naechstes?" : "Wechseln zu:", 12, 124, Color::White);
+        Label(s, p.Must() ? "Wen schickst du als naechstes?" : "Wechseln zu:", 12, y0 + 64, Color::White);
         for (int i = 0; i < TEAM_MAX - 1; i++) {
             const AskMon &m = a.swap[i].mon;
-            int x = 10 + i * 192;
-            s.DrawRect((u32)x, 146, 188, 56, m.species && p.Swap() == i ? sel : box, true);
+            int x = 10 + i * (half + 4);
+            s.DrawRect((u32)x, (u32)(y0 + 86), (u32)half, 56, m.species && p.Swap() == i ? sel : box, true);
             if (!m.species) continue;
-            Label(s, MonName(m.species), x + 8, 150, Color::White);
+            Label(s, MonName(m.species), x + 8, y0 + 90, Color::White);
             snprintf(t, sizeof(t), "Lv.%u   KP %u%%", (unsigned)m.level, (unsigned)m.hp);
-            Label(s, t, x + 8, 168, line);
-            Bar(s, x + 8, 190, 170, m.hp);
+            Label(s, t, x + 8, y0 + 108, line);
+            Bar(s, x + 8, y0 + 130, half - 18, m.hp);
         }
-        Label(s, p.Must() ? "Steuerkreuz + A" : "A: wechseln   B: zurueck", 12, 214, line);
+        Label(s, p.Must() ? "Steuerkreuz + A" : "A: wechseln   B: zurueck", 12, y0 + 154, line);
         return;
     }
     for (int i = 0; i < MOVES; i++) {
-        int x = 10 + (i & 1) * 192, y = 124 + (i >> 1) * 42;
+        int x = 10 + (i & 1) * (half + 4), y = y0 + 64 + (i >> 1) * 42;
         const AskMove &m = a.move[i];
         bool on = p.Move() == i;
-        s.DrawRect((u32)x, (u32)y, 188, 38, on ? (aim ? Color(150, 80, 60) : sel) : box, true);
+        s.DrawRect((u32)x, (u32)y, (u32)half, 38, on ? (aim ? Color(150, 80, 60) : sel) : box, true);
         if (!m.id) continue;
         const char *n = GameText::Move(m.id);
         if (n) snprintf(t, sizeof(t), "%s", n); else snprintf(t, sizeof(t), "Attacke %u", (unsigned)m.id);
@@ -700,7 +733,7 @@ static void DrawPick(const Screen &s, const Picker &p, int left) {
         snprintf(t, sizeof(t), "AP %u/%u", (unsigned)m.pp, (unsigned)m.ppMax);
         Label(s, t, x + 6, y + 19, p.Usable(i) ? line : dim);
     }
-    Label(s, aim ? "Welches Ziel?   A: los   B: zurueck" : p.CanSwap() ? "Dein Zug!   A: Attacke   X: wechseln" : "Dein Zug!   Steuerkreuz + A", 12, 214, line);
+    Label(s, aim ? "Welches Ziel?   A: los   B: zurueck" : p.CanSwap() ? "Dein Zug!   A: Attacke   X: wechseln" : "Dein Zug!   Steuerkreuz + A", 12, y0 + 154, line);
 }
 
 static const char *MoveName(u16 id, char *buf, size_t cap) {
@@ -756,6 +789,15 @@ static void DrawGains(const Screen &s, const CoopFight::Gain *g, int n, bool hea
     if (healed) Label(s, "Alle besiegt: dein Team wurde geheilt", 40, y, Color(255, 122, 89));
 }
 
+static Picker s_pickView;                                 // Auswahl fuer den unteren Bildschirm
+static int    s_pickLeft = 0;
+static bool   s_pickBelow = false;
+bool DrawBottom(const Screen &bottom) {
+    if (!s_pickBelow) return false;
+    DrawPick(bottom, s_pickView, s_pickLeft);
+    return true;
+}
+
 bool Draw(const Screen &top, u64 now) {
     static u32 prev = 0;
     static u64 bSince = 0;
@@ -763,7 +805,7 @@ bool Draw(const Screen &top, u64 now) {
     u32 down = Controller::GetKeysDown(), pressed = down & ~prev;
     prev = down;
 
-    static Picker view;                                     // gross: nicht auf den Stapel
+    Picker &view = s_pickView;
     bool pick;
     int left = 0;
     static const struct { u32 key; Picker::Pad pad; } kPad[] = { { Key::DPadUp, Picker::UP }, { Key::DPadDown, Picker::DOWN },
@@ -772,7 +814,7 @@ bool Draw(const Screen &top, u64 now) {
         Choice c;
         bool done = false;
         Lock l(s_mutex);
-        pick = s_pick.State() != Picker::P_OFF;
+        pick = PickShown(now);
         static bool was = false;
         if (pick && was) {                                  // erst ab dem zweiten Bild: kein gehaltener Knopf zaehlt
             for (const auto &k : kPad) if ((pressed & k.key) && s_pick.Press(k.pad, c)) { done = true; break; }
@@ -782,10 +824,12 @@ bool Draw(const Screen &top, u64 now) {
             if (s_blobTo) s_out.Put(B_CHOICE, &c);
             Log::Write("koop: Auswahl geschickt: %s %u, Ziel %u", c.move >= SWAP ? "Teamplatz" : "Attacke", (unsigned)(c.move & (SWAP - 1)) + 1, (unsigned)c.target);
         }
-        pick = s_pick.State() != Picker::P_OFF;
+        pick = PickShown(now);
         if (pick) { view = s_pick; left = s_pickUntil > now ? (int)((s_pickUntil - now) / 1000) : 0; }
     }
-    if (pick) { DrawPick(top, view, left); return true; }
+    s_pickLeft = left;
+    s_pickBelow = pick && CoopMirror::Playing();
+    if (pick && !s_pickBelow) { DrawPick(top, view, left); return true; }
     {
         static Forget f;
         static CoopFight::LearnView v;
@@ -881,7 +925,7 @@ bool Draw(const Screen &top, u64 now) {
                 } else snprintf(a, sizeof(a), "L halten: zurueck zu deinem Ort");
             } else lSince = 0;
         }
-        if (!a[0] && s_guestFight) snprintf(a, sizeof(a), "Doppelkampf laeuft, gleich bist du dran");
+        if (!a[0] && s_guestFight && !CoopMirror::Playing()) snprintf(a, sizeof(a), CoopMirror::Active() ? "Kampf wird geladen: bleib kurz stehen" : "Doppelkampf laeuft, gleich bist du dran");
         if (!a[0] && CoopFight::Choosing(left)) snprintf(a, sizeof(a), "%s ist dran ... %d s", s_partnerName, left);
         if (!a[0] && s_toast[0]) {
             if (now - s_toastAt < (s_toast2[0] ? 5000 : 3500)) { snprintf(a, sizeof(a), "%s", s_toast); snprintf(b, sizeof(b), "%s", s_toast2); }

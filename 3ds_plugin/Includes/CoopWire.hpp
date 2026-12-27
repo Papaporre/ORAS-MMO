@@ -18,7 +18,8 @@ static const int POKE_SIZE = 0xE8 + 0x1C;       // gespeicherte Daten + errechne
 static const int MOVES = 4;
 enum Pos : uint8_t { POS_HOST = 0, POS_FOE1 = 1, POS_GUEST = 2, POS_FOE2 = 3 };   // Plaetze im Doppelkampf
 
-enum Blob : uint8_t { B_NONE = 0, B_TEAM, B_ASK, B_CHOICE, B_OVER, B_RESULT, B_BEATEN, B_COUNT };
+enum Blob : uint8_t { B_NONE = 0, B_TEAM, B_ASK, B_CHOICE, B_OVER, B_RESULT, B_BEATEN,
+                      B_FIGHT, B_MON, B_SEED, B_RECORD, B_TAUGHT, B_COUNT };   // ab B_FIGHT: gemeinsames Kampfbild
 
 #pragma pack(push, 1)
 struct Team {                                   // Gast -> Host, nach dem Ja
@@ -51,6 +52,26 @@ struct ResultMon {                              // was der Kampf mit einem Pokem
     uint8_t  pp[MOVES];
 };
 struct Outcome { uint8_t count; ResultMon mon[TEAM_MAX]; };   // Host -> Gast, am Ende des Kampfs
+
+// ---- Gemeinsames Kampfbild (CoopMirror): alles, womit der Gast denselben Kampf noch einmal rechnen kann. Host -> Gast
+static const int RECORD_MAX = 48, MONS_MAX = 12;
+struct FightHead {                              // aus der Kampf-Vorbereitung des Hosts
+    uint8_t  id, hosts, foes, foes2, pals, palIndex[TEAM_MAX], female, multi;   // Anzahl je Seite; multi: schon im Spiel zwei Trainer
+    uint16_t trainer[2];
+    uint8_t  situ[0x28], enc[0x18], cond[0x28];  // Ort und Wetter / Einblendung und Musik / Bedingungen
+    uint8_t  ids[8], lang, name[26];             // wer der Host ist: davon haengen EP und Zutraulichkeit ab
+    char     pal[16];                           // so heisst der Gast in diesem Kampf
+};
+struct FightMon  { uint8_t id, side, index, pad; uint8_t poke[POKE_SIZE]; };   // side: Teilnehmer (Pos)
+struct FightSeed { uint8_t id, seed[16]; };     // Startwert des Zufalls
+struct Record {                                 // eine Eingabe-Runde, so wie das Spiel sie fuer Kampfvideos aufzeichnet
+    uint8_t  id, len;
+    uint16_t at;                                // Stelle in der Aufzeichnung
+    uint8_t  data[RECORD_MAX];
+    uint32_t rng, mons;                         // Pruefsummen in diesem Moment: Zufall, alle Pokemon
+    uint16_t hp[MONS_MAX];
+};
+struct Taught { uint8_t id, mon, slot, pad; uint16_t move; };   // Host hat entschieden: Attacke auf Platz slot, 4 = nicht lernen
 #pragma pack(pop)
 
 static const uint8_t MOVE_OK = 0x80, NO_TARGET = 0xFF, SWAP = 0x10;
@@ -65,6 +86,11 @@ inline int BlobSize(uint8_t kind) {
         case B_OVER:   return (int)sizeof(Over);
         case B_RESULT: return (int)sizeof(Outcome);
         case B_BEATEN: return (int)sizeof(Beaten);
+        case B_FIGHT:  return (int)sizeof(FightHead);
+        case B_MON:    return (int)sizeof(FightMon);
+        case B_SEED:   return (int)sizeof(FightSeed);
+        case B_RECORD: return (int)sizeof(Record);
+        case B_TAUGHT: return (int)sizeof(Taught);
         default:       return 0;
     }
 }
@@ -81,6 +107,7 @@ class Sender {
 public:
     void Clear() { head = count = 0; }
     int  Pending() const { return count; }
+    int  Free() const { return CAP - count; }
     bool Put(uint8_t kind, const void *data) {
         int size = BlobSize(kind), parts = Parts(size);
         if (!size || count + parts > CAP) return false;
@@ -106,7 +133,7 @@ public:
         return true;
     }
 private:
-    static const int CAP = 48;
+    static const int CAP = 192;                 // ein ganzer Kampf: 9 Pokemon des Hosts und der Gegner = 90 Teile
     uint8_t q[CAP][FRAG];
     int head = 0, count = 0;
 };
@@ -133,6 +160,26 @@ private:
     uint8_t kind = 0, next = 0;
     uint8_t buf[BLOB_MAX + 4 + FRAG_DATA];
 };
+
+// Aufzeichnung des Spiels: Kopfbyte (Bit 4-6 Art, 0-3 Anzahl); Art 1 = Eingaben, je Teilnehmer 1 Byte (Bit 5-7 wer, 0-4 wie
+// viele) + 4 Byte je Eingabe. Liest wie das Spiel (0xA55AC): true = ab pos kommt etwas, das Teilnehmer who weiterbringt.
+inline bool RecordReady(const uint8_t *d, uint32_t pos, uint32_t size, uint8_t who) {
+    while (pos < size) {
+        uint8_t h = d[pos++], kind = h >> 4 & 7, n = h & 15;
+        if (kind == 2) continue;                // Rundenmarke
+        if (kind != 1 || !n || n > 4) return true;      // Ende-Zeichen oder Unsinn: das Spiel soll es selbst sehen
+        bool mine = false;
+        for (int i = 0; i < n; i++) {
+            if (pos >= size) return false;
+            uint8_t b = d[pos++];
+            if (pos + (b & 31) * 4u > size) return false;       // noch nicht ganz da
+            mine |= (b >> 5) == who;
+            pos += (b & 31) * 4u;
+        }
+        if (mine) return true;
+    }
+    return false;
+}
 
 // Ziele, die der Mitspieler auf Platz 2 selbst waehlen darf, je nach Zielart der Attacke (0 = das Spiel bestimmt es).
 // Zielarten der 6. Generation: 0 ein anderes Pokemon, 1 selbst oder Partner, 2 Partner, 3 ein Gegner

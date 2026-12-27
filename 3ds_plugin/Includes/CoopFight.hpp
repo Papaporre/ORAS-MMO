@@ -40,6 +40,15 @@ void Learn(u32 gs, const Missed &m, int slot);
 bool CanEvolve(u32 gs, const Ref *mons, int n);
 void Evolve(u32 gs, const Ref *mons, int n);                 // startet das Ereignis; vorher eigene Modelle entfernen
 
+// Fuer CoopMirror: gepruefte Funktionen des Spiels und das Kampfmodul
+struct Native { u32 heap, make, free, partyNew, partyFree, trNew, trClass, trLoad, pkSave, pkLoad, move, setMove, push; };
+bool GetNative(Native &n);
+u32  BattleModule();                                         // 0 = noch nicht geladen (oder unbekannt)
+bool Jump(u32 at, u32 to, u32 &go);                          // Sprung an einen Funktionsanfang; go = dahinter weiter
+void PutName(u32 str, const char *name);
+int  Pals(const u8 *&index);                                 // Host: welche der geschickten Pokemon mitkaempfen
+void SlowMode(bool on);                                      // Host: mehr Bedenkzeit, der Mitspieler sieht den Kampf mit
+
 } // namespace CoopFight
 
 // Von Coop.cpp

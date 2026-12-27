@@ -10,4 +10,5 @@ namespace CoopKeys {
 bool Install();                       // einmal beim Start; false = Spielversion passt nicht
 void Set(bool locked);
 bool Locked();
+void Pulse(bool on);                   // alle 1,2 s kurz A druecken (Kampfbild: Texte und Fenster laufen von selbst weiter)
 }

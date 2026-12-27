@@ -1527,7 +1527,7 @@ bool OnFrame(const Screen &screen) {
     s_busy = true;
     if (s_hold) { s_busy = false; return false; }
     bool r = OnFrameImpl(screen);
-    if (screen.IsTop && Coop::Draw(screen, osGetTime())) r = true;
+    if (screen.IsTop ? Coop::Draw(screen, osGetTime()) : Coop::DrawBottom(screen)) r = true;
     s_busy = false;
     return r;
 }

@@ -1,4 +1,5 @@
 #include "CoopFight.hpp"
+#include "CoopMirror.hpp"
 #include "GameAddr.hpp"
 #include "Log.hpp"
 #include "SafePatch.hpp"
@@ -311,7 +312,7 @@ void Evolve(u32 gs, const Ref *mons, int n) {
 }
 
 // Namen in einen Textpuffer des Spiels schreiben (+4 Zeichen, +8 Platz, +0xA Laenge)
-static void PutName(u32 str, const char *name) {
+void PutName(u32 str, const char *name) {
     if (!Ok(str, 0x10)) return;
     u32 to = R32(str + 4);
     int cap = R16(str + 8), n = 0;
@@ -320,6 +321,12 @@ static void PutName(u32 str, const char *name) {
     W16(to + n * 2, 0);
     W16(str + 0xA, (u16)n);
 }
+
+bool GetNative(Native &n) {
+    n = Native{ fHeap, fNew, fDelete, fPartyNew, fPartyFree, fTrNew, fTrClass, fTrLoad, fPkSave, fPkLoad, fMove, fSetMove, fPush };
+    return s_ok;
+}
+int Pals(const u8 *&index) { index = s_palIndex; return s_pals; }
 
 // Vorbereitung: +0 Art, +1 Regel (0 Einzel, 1 Doppel), +0x48 Funk, +0x49 Mehrspieler (3 = mit Partner, 4 = zwei Trainer),
 // +0x4C.. Teams und +0x6C.. Trainer nach Teilnehmer (0 Host, 1 Gegner, 2 Partner, 3 zweiter Gegner)
@@ -413,7 +420,8 @@ static const u32 OFF_NEXT = 0xE31C, OFF_NEXT_SLOT1 = 0xDBCE4, OFF_NEXT_SLOT2 = 0
 static const u32 OFF_BENCH = 0x79034, OFF_HELD = 0x79458, OFF_ITEM = 0x796BC;             // wer kann rein, wird es festgehalten, getragenes Item
 static const u32 OFF_EXP = 0x324D0, OFF_FINISH = 0x15378, OFF_SICK = 0x735FC, OFF_GLOBALS = 0x15A00;    // EP ausrechnen, Teams zurueckschreiben, Status
 static const u32 ITEM_SHED_SHELL = 0x127, NOT_HELD = 5;
-static const u32 THINK_MS = 45000;
+static u32 THINK_MS = 45000;                                 // mit gemeinsamem Kampfbild laenger: der Gast ist etwas hinterher
+void SlowMode(bool on) { THINK_MS = on ? 75000 : 45000; }
 
 static Mutex s_m;
 static volatile bool s_run = false;
@@ -556,7 +564,7 @@ static u32 FinishHook(u32 mm) {
 }
 
 // Sprung an den Anfang einer Funktion des Kampfmoduls schreiben. Das Modul wird je Kampf neu geladen: danach ist es weg.
-static bool Jump(u32 at, u32 to, u32 &go) {
+bool Jump(u32 at, u32 to, u32 &go) {
     go = at + 8;
     __sync_synchronize();
     u32 code[2] = { 0xE51FF004, to };                        // ldr pc, [pc, #-4]
@@ -671,6 +679,12 @@ void End() {
     Log::Write("koop: Doppelkampf vorbei");
 }
 
+u32 BattleModule() {
+    u32 a = R32(LIT_A), b = R32(LIT_B);
+    if (a == GameAddr::RoUnresolved() || b == GameAddr::RoUnresolved() || a < OFF_A) return 0;  // noch nicht geladen
+    return b == a - OFF_A + OFF_B && !((a - OFF_A) & 0xFFF) ? a - OFF_A : 0;
+}
+
 void HookBattleModule() {
     if (!s_run || s_hooked || s_told) return;
     u32 a = R32(LIT_A), b = R32(LIT_B);
@@ -703,6 +717,7 @@ void HookBattleModule() {
     const u32 next[2] = { base + OFF_NEXT_SLOT1, base + OFF_NEXT_SLOT2 };
     if (s_hooked) for (u32 at : next)
         if (R32(at) != base + OFF_NEXT || !SafePatch::Code32(at, (u32)NextHook)) Log::Write("koop: naechstes Pokemon bleibt KI (%08lX)", (unsigned long)at);
+    if (s_hooked) CoopMirror::HostModule(base);
     Log::Write("koop: Kampfmodul bei %08lX, Steuerung durch den Mitspieler %s", (unsigned long)base, s_hooked ? "an" : "AUS");
 }
 
