@@ -12,6 +12,7 @@
  *    sacas del botón, se cancela). Controles directos: interruptores y selectores de 3 opciones en la táctil.
  *  - Nada se pisa: cada zona tiene su sitio fijo (p. ej. el nombre va encima del personaje 3D, no sobre él).
  */
+#include "CoopKeys.hpp"
 #include "GameHook.hpp"
 #include "Ui.hpp"
 #include "UiGfx.hpp"
@@ -1341,6 +1342,7 @@ static int PageKey() { return s_sec * 1000 + (s_subPlayer ? 100 + s_subPlayer : 
 static uint64_t UiTick() { return svcGetSystemTick(); }
 
 bool OnMenuHotkey() {
+    if (CoopKeys::Locked()) return false;                     // Koop: das Kampffenster hat Vorrang
     if (s_wantCtrpf) { s_wantCtrpf = false; return true; }    // segunda llamada: abrir CTRPF
     bool wasPaused = Process::IsPaused();
     // v16.3: primero el OSD termina el cuadro que esté dibujando y deja de dibujar; DESPUÉS se pausa el juego. Antes se

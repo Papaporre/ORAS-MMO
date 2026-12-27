@@ -2,6 +2,7 @@
 #include "CoopLogic.hpp"
 #include "CoopWire.hpp"
 #include "CoopFight.hpp"
+#include "CoopKeys.hpp"
 #include "GameText.hpp"
 #include "App.hpp"
 #include "GameHook.hpp"
@@ -85,7 +86,6 @@ static bool     s_guestFight = false;              // Gast: Kampf laeuft beim Ho
 static u64      s_pickUntil = 0, s_guestSince = 0;
 static u32      s_fightEv = 0;
 static u32      s_doneEv = 0;                      // dieser Kampf ist schon vorbereitet
-static volatile bool s_lockKeys = false;
 
 bool SendBlob(u8 kind, const void *data) {
     Lock l(s_mutex);
@@ -192,17 +192,20 @@ static void Arrive(u64 now, u8 &tell) {
     EndTrip();
 }
 
-// Eingabe des Spiels aus- und einschalten, solange der Gast waehlt: derselbe Schalter, den das Spiel selbst benutzt
-// (GameSystem+0xC: 0 aus, 1 an, 2 nichts zu tun; +0xD = zuletzt gesetzt).
-static void KeyLock(u32 gs) {
-    static bool locked = false;
-    volatile u8 *g = (volatile u8 *)gs;
-    if (s_lockKeys) { if (g[0xD] != 0 || g[0xC] == 1) g[0xC] = 0; locked = true; }
-    else if (locked) { g[0xC] = 1; locked = false; }
+// Solange das Kampffenster offen ist, gehoeren alle Tasten ihm. Danach bleibt die Sperre, bis alles losgelassen ist: sonst
+// gilt das A, mit dem der Gast bestaetigt, im Spiel als neuer Druck und spricht die naechste Figur an.
+static void KeyLock() {
+    bool open;
+    { Lock l(s_mutex); open = s_pick.State() != Picker::P_OFF; }
+    bool want = open || (CoopKeys::Locked() && (Controller::GetKeysDown() != 0 || Touch::IsDown()));
+    if (want != CoopKeys::Locked()) {
+        CoopKeys::Set(want);
+        Log::Write("koop: Tasten %s", want ? "nur fuer das Kampffenster" : "wieder frei");
+    }
 }
 
 void FightFrame(u32 gs) {
-    KeyLock(gs);
+    KeyLock();
     CoopFight::HookBattleModule();
     if (!s_giveTeam) return;
     s_giveTeam = false;
@@ -355,6 +358,7 @@ bool Install() {
     }
     Log::Write("koop: Trainer-Blickfeld %s (0x%08lX)", s_eyeOn ? "ok" : "aus", (unsigned long)eye);
     s_fightOk = s_on && CoopFight::Resolve();
+    CoopKeys::Install();
     return s_on;
 }
 
@@ -426,7 +430,6 @@ void Tick(u64 now, bool canJoin) {
         s_logic.Tick(now);
         if (s_pick.State() != Picker::P_OFF && now > s_pickUntil + 3000) s_pick.Stop();      // Host meldet sich nicht mehr
         if (s_guestFight && now - s_guestSince > 180000) s_guestFight = false;
-        s_lockKeys = s_pick.State() != Picker::P_OFF;
     }
     PumpBlobs();
 }
