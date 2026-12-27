@@ -18,6 +18,7 @@ bool Resolve();                                              // nach CoopFight::
 
 // ---- Host (Spiel-Thread)
 bool HostSend(u32 ev, const Coop::Team &team, const char *name);       // nach CoopFight::Build() == PARTNER; false = ohne Kampfbild
+bool HookTeach(u32 base);
 void HostModule(u32 base);                                   // Kampfmodul ist da
 void HostFrame();
 void HostEnd();
@@ -33,7 +34,11 @@ bool Finish(u32 ev, u32 gs);                                 // vor Update: true
 void After(u32 ev, bool gone);                               // nach Update; gone = Ereignis ist fertig
 void GuestFrame();                                           // jedes Bild
 bool Active();                                               // wird geladen oder laeuft
-bool Playing();                                              // Ereignis laeuft: Tasten gehoeren dem Plugin
+bool Playing();                                              // Ereignis laeuft
+bool Watching();                                             // der Kampf wird hier nachgerechnet
+bool HasMenu();                                              // Auswahl laeuft ueber das echte Kampfmenue
+bool KeysOurs();                                             // Tasten gehoeren dem Plugin (nicht, solange das Menue offen ist)
+bool SawAll();                                               // letzter Kampf wurde bis zum Ende gezeigt
 bool Behind();                                               // zeigt noch, was schon passiert ist: mit der Auswahl warten
 
 } // namespace CoopMirror

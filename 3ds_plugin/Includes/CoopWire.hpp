@@ -19,7 +19,7 @@ static const int MOVES = 4;
 enum Pos : uint8_t { POS_HOST = 0, POS_FOE1 = 1, POS_GUEST = 2, POS_FOE2 = 3 };   // Plaetze im Doppelkampf
 
 enum Blob : uint8_t { B_NONE = 0, B_TEAM, B_ASK, B_CHOICE, B_OVER, B_RESULT, B_BEATEN,
-                      B_FIGHT, B_MON, B_SEED, B_RECORD, B_TAUGHT, B_COUNT };   // ab B_FIGHT: gemeinsames Kampfbild
+                      B_FIGHT, B_MON, B_SEED, B_RECORD, B_TAUGHT, B_ACTION, B_COUNT };   // ab B_FIGHT: gemeinsames Kampfbild
 
 #pragma pack(push, 1)
 struct Team {                                   // Gast -> Host, nach dem Ja
@@ -72,6 +72,9 @@ struct Record {                                 // eine Eingabe-Runde, so wie da
     uint32_t rng, mons;                         // Pruefsummen in diesem Moment: Zufall, alle Pokemon
     uint16_t hp[MONS_MAX];
 };
+struct Action { uint8_t id, must, pad[2]; uint32_t act; };      // Gast -> Host: Auswahl aus dem echten Kampfmenue, Format des Spiels
+enum { ACT_FIGHT = 1, ACT_ITEM = 2, ACT_SWAP = 3 };             // Bit 0-3; Angriff: Ziel Bit 4-7, Attacke ab 8; Wechsel: Teamplatz ab 7;
+inline uint16_t ActItem(uint32_t a) { return (uint16_t)(a >> 7); }   // Item: fuer Teamplatz Bit 4-6, Nummer ab 7, Attackenplatz ab 23
 struct Taught { uint8_t id, mon, slot, pad; uint16_t move; };   // Host hat entschieden: Attacke auf Platz slot, 4 = nicht lernen
 #pragma pack(pop)
 
@@ -92,6 +95,7 @@ inline int BlobSize(uint8_t kind) {
         case B_SEED:   return (int)sizeof(FightSeed);
         case B_RECORD: return (int)sizeof(Record);
         case B_TAUGHT: return (int)sizeof(Taught);
+        case B_ACTION: return (int)sizeof(Action);
         default:       return 0;
     }
 }

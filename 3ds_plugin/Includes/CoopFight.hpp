@@ -25,6 +25,7 @@ bool Running();
 void End();
 void HookBattleModule();                                     // Spiel-Thread, jedes Bild waehrend des Kampfs
 void OnChoice(const Coop::Choice &c);                        // Netz-Thread
+void OnAction(const Coop::Action &a);                        // ebenso, aus dem echten Kampfmenue
 bool Choosing(int &secondsLeft);                             // Host: der Mitspieler waehlt gerade
 
 // Gast, Spiel-Thread: Ergebnis des Kampfs auf das eigene Team anwenden (EP, Fleisspunkte, Level, neue Attacken, KP, AP, Status)
@@ -41,9 +42,10 @@ bool CanEvolve(u32 gs, const Ref *mons, int n);
 void Evolve(u32 gs, const Ref *mons, int n);                 // startet das Ereignis; vorher eigene Modelle entfernen
 
 // Fuer CoopMirror: gepruefte Funktionen des Spiels und das Kampfmodul
-struct Native { u32 heap, make, free, partyNew, partyFree, trNew, trClass, trLoad, pkSave, pkLoad, move, setMove, push; };
+struct Native { u32 heap, make, free, partyNew, partyFree, trNew, trClass, trLoad, pkSave, pkLoad, move, setMove, push, itemInfo; };
 bool GetNative(Native &n);
 u32  BattleModule();                                         // 0 = noch nicht geladen (oder unbekannt)
+bool HookLiveExp(u32 base);                                  // EP auch fuer Teilnehmer 2 sofort; bei Host und Gast genau gleich
 bool Jump(u32 at, u32 to, u32 &go);                          // Sprung an einen Funktionsanfang; go = dahinter weiter
 void PutName(u32 str, const char *name);
 int  Pals(const u8 *&index);                                 // Host: welche der geschickten Pokemon mitkaempfen
@@ -54,5 +56,6 @@ void SlowMode(bool on);                                      // Host: mehr Beden
 // Von Coop.cpp
 namespace Coop {
 bool SendBlob(u8 kind, const void *data);                    // an den Mitspieler
+bool SendAction(u32 act, bool must);                         // Gast: Auswahl zur offenen Frage des Hosts; false = keine offen
 bool FighterHere();                                          // Mitspieler noch verbunden
 }

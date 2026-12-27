@@ -323,7 +323,7 @@ void PutName(u32 str, const char *name) {
 }
 
 bool GetNative(Native &n) {
-    n = Native{ fHeap, fNew, fDelete, fPartyNew, fPartyFree, fTrNew, fTrClass, fTrLoad, fPkSave, fPkLoad, fMove, fSetMove, fPush };
+    n = Native{ fHeap, fNew, fDelete, fPartyNew, fPartyFree, fTrNew, fTrClass, fTrLoad, fPkSave, fPkLoad, fMove, fSetMove, fPush, fItemInfo };
     return s_ok;
 }
 int Pals(const u8 *&index) { index = s_palIndex; return s_pals; }
@@ -419,9 +419,10 @@ static const u32 OFF_AI = 0xD0C8, OFF_AI_SLOT = 0xDBCAC, OFF_AUTO_TARGET = 0x77C
 static const u32 OFF_NEXT = 0xE31C, OFF_NEXT_SLOT1 = 0xDBCE4, OFF_NEXT_SLOT2 = 0xDBD00;   // naechstes Pokemon: nach K.o. / nach Attacken wie Kehrtwende
 static const u32 OFF_BENCH = 0x79034, OFF_HELD = 0x79458, OFF_ITEM = 0x796BC;             // wer kann rein, wird es festgehalten, getragenes Item
 static const u32 OFF_EXP = 0x324D0, OFF_FINISH = 0x15378, OFF_SICK = 0x735FC, OFF_GLOBALS = 0x15A00;    // EP ausrechnen, Teams zurueckschreiben, Status
+static const u32 OFF_GIVE = 0x6A39C, OFF_DOWN = 0x25590, OFF_LATE = 0x6BC94;   // EP verteilen (Team, Tabelle) / nach jedem Besiegten / nachgeholt
 static const u32 ITEM_SHED_SHELL = 0x127, NOT_HELD = 5;
 static u32 THINK_MS = 45000;                                 // mit gemeinsamem Kampfbild laenger: der Gast ist etwas hinterher
-void SlowMode(bool on) { THINK_MS = on ? 75000 : 45000; }
+void SlowMode(bool on) { THINK_MS = on ? 120000 : 45000; }
 
 static Mutex s_m;
 static volatile bool s_run = false;
@@ -432,6 +433,7 @@ static bool s_open = false, s_answered = false;             // Frage gestellt / 
 static bool s_must = false;                                  // die Frage ist: wen schickst du als naechstes?
 static u64  s_since = 0;
 static Choice s_choice;
+static u32    s_action = 0;                                   // statt s_choice: Auswahl aus dem echten Menue
 
 typedef u32 (*AiFn)(u32 client, u32 *seq);
 
@@ -505,7 +507,13 @@ typedef u32 (*ExpFn)(u32 ctx, u32 flow, u32 party, u32 dead, ExpRow *out);
 } // namespace CoopFight
 // Die Originale nach unserem Haken: ihre ersten beiden Befehle, dann hinter den Haken springen
 extern "C" {
-u32 g_coopExpGo = 0, g_coopFinishGo = 0;
+u32 g_coopExpGo = 0, g_coopFinishGo = 0, g_coopGiveGo = 0, g_coopLateGo = 0;
+__attribute__((naked, noinline)) u32 CoopGiveOrig(u32, u32) {
+    asm volatile("push {r3-r7, lr}\n mov r4, r0\n ldr ip, =g_coopGiveGo\n ldr pc, [ip]\n .ltorg\n");
+}
+__attribute__((naked, noinline)) u32 CoopLateOrig(u32) {
+    asm volatile("push {r4-r11, lr}\n sub sp, sp, #0x14\n ldr ip, =g_coopLateGo\n ldr pc, [ip]\n .ltorg\n");
+}
 __attribute__((naked, noinline)) u32 CoopExpOrig(u32, u32, u32, u32, void *) {
     asm volatile("push {r0-r11, lr}\n sub sp, sp, #0x4C\n ldr ip, =g_coopExpGo\n ldr pc, [ip]\n .ltorg\n");
 }
@@ -516,15 +524,21 @@ __attribute__((naked, noinline)) u32 CoopFinishOrig(u32) {
 namespace CoopFight {
 
 // Ein Gegner ist besiegt. Das Spiel rechnet nur fuer das Team des Hosts; wir lassen es dasselbe fuer das zweite Team tun.
+static ExpRow s_round[6];                                    // Team von Teilnehmer 2, nach Platz: seit dem letzten Verteilen
 static u32 ExpHook(u32 ctx, u32 flow, u32 party, u32 dead, ExpRow *out) {
     u32 r = CoopExpOrig(ctx, flow, party, dead, out);
-    if (!s_run || party != R32(flow + 8) + 4) return r;
+    if ((!s_run && !CoopMirror::Watching()) || party != R32(flow + 8) + 4) return r;
     static ExpRow row[6];
     u32 pal = party + 2 * 0x1C;
     CoopExpOrig(ctx, flow, pal, dead, row);
     for (int i = 0; i < R8(pal + 0x18) && i < 6; i++) {
         int m = R8(R32(pal + i * 4) + 0x19) - 6;             // Nummern 6-11 = Teilnehmer 2; durch Wechsel aendert sich der Platz
         if (m < 0 || m >= TEAM_MAX || !row[i].exp) continue;
+        ExpRow &t = s_round[i];                              // zusammenzaehlen wie das Spiel (0x2569C)
+        t.exp += row[i].exp;
+        for (int k = 0; k < 6; k++) t.ev[k] = (u16)(t.ev[k] + row[i].ev[k]);
+        if (!t.bonus) t.bonus = row[i].bonus;
+        if (!row[i].share) t.pad[0] = 0;
         s_gain[m].exp += row[i].exp;
         for (int k = 0; k < 6; k++) s_gain[m].ev[k] = (u16)(s_gain[m].ev[k] + row[i].ev[k]);
     }
@@ -532,6 +546,29 @@ static u32 ExpHook(u32 ctx, u32 flow, u32 party, u32 dead, ExpRow *out) {
 }
 
 // Der Kampf ist vorbei und das Spiel schreibt die Teams zurueck: den Endstand des Mitspielers schicken
+// Das Spiel verteilt EP nur an das Team des Spielers. Direkt danach geben wir sie mit derselben Funktion auch Teilnehmer 2:
+// Meldung, Level, Werte und neue Attacken kommen dann vom Spiel. Beim Gast laeuft genau dasselbe, sonst wichen die Kaempfe ab.
+static u32 s_expBase = 0;
+static void StartRound() { memset(s_round, 0, sizeof(s_round)); for (ExpRow &t : s_round) t.pad[0] = 1; }
+static u32 GiveRound(u32 flow) {
+    bool any = false;
+    for (const ExpRow &t : s_round) any |= t.exp != 0;
+    return any && (s_run || CoopMirror::Watching()) ? ((F3)(s_expBase + OFF_GIVE))(flow, R32(flow + 8) + 4 + 2 * 0x1C, (u32)s_round) : 0;
+}
+static u32 GiveHook(u32 flow, u32 side) { StartRound(); u32 r = CoopGiveOrig(flow, side); return r | GiveRound(flow); }
+static u32 LateHook(u32 flow) { StartRound(); u32 r = CoopLateOrig(flow); return r | GiveRound(flow); }
+
+bool HookLiveExp(u32 base) {
+    static const u32 kExp[4]  = { 0xE92D4FFF, 0xE24DD04C, 0xE3A03000, 0xE1A02003 };
+    static const u32 kGive[4] = { 0xE92D4FF0, 0xE24DD04C, 0xE1A07001, 0xE1A06002 };
+    static const u32 kDown[4] = { 0xE92D40F8, 0xE1A04000, 0xE1A05001, 0xE5900004 };
+    static const u32 kLate[4] = { 0xE92D4FF0, 0xE24DD014, 0xE1A04000, 0xE3A00000 };
+    if (!GameAddr::Match(base + OFF_GIVE, kGive, 4) || !GameAddr::Match(base + OFF_DOWN, kDown, 4) || !GameAddr::Match(base + OFF_LATE, kLate, 4)) return false;
+    if (R32(base + OFF_EXP) != 0xE51FF004 && !(GameAddr::Match(base + OFF_EXP, kExp, 4) && Jump(base + OFF_EXP, (u32)ExpHook, g_coopExpGo))) return false;
+    s_expBase = base;
+    return Jump(base + OFF_DOWN, (u32)GiveHook, g_coopGiveGo) && Jump(base + OFF_LATE, (u32)LateHook, g_coopLateGo);
+}
+
 static u32 FinishHook(u32 mm) {
     if (s_run && !s_sent) {
         s_sent = true;
@@ -600,6 +637,7 @@ static u32 NextHook(u32 client, u32 *seq) {
         Lock l(s_m);
         got = s_answered;
         c = s_choice;
+        if (s_action) c.move = (u8)(SWAP + (s_action >> 7 & 7));
     }
     if (got) {
         Ask a;
@@ -619,6 +657,23 @@ static u32 NextHook(u32 client, u32 *seq) {
     return 1;
 }
 
+// Auswahl aus dem echten Menue: der Gast hatte dabei denselben Kampf vor sich, trotzdem nichts ungeprueft uebernehmen
+static bool ApplyAction(u32 client, u32 act) {
+    u32 kind = act & 0xF, con = R32(client + 8), team = con + 4 + 2 * 0x1C;
+    Ask a;
+    MakeAsk(client, a);
+    if (kind == ACT_SWAP) { Choice c = { 0, (u8)(SWAP + (act >> 7 & 7)), NO_TARGET }; return Apply(client, c); }
+    if (kind == ACT_ITEM) {
+        if (!ActItem(act) || (act >> 4 & 7) >= R8(team + 0x18)) return false;
+        W32(R32(client + 0x10), act);
+        return true;
+    }
+    if (kind != ACT_FIGHT) return false;
+    u32 waza = act >> 8 & 0xFFFF;
+    for (const AskMove &m : a.move) if (m.id == waza && (m.flags & MOVE_OK)) { W32(R32(client + 0x10), act); return true; }
+    return false;
+}
+
 static u32 AiHook(u32 client, u32 *seq) {
     AiFn orig = (AiFn)(s_base + OFF_AI);
     if (!s_run || R8(client + 0x90) != 2) return orig(client, seq);
@@ -636,14 +691,17 @@ static u32 AiHook(u32 client, u32 *seq) {
     }
     Choice c;
     bool got;
+    u32 act;
     {
         Lock l(s_m);
         got = s_answered;
         c = s_choice;
+        act = s_action;
     }
     if (got) {
-        if (s_since && Apply(client, c)) {
-            if (c.move >= SWAP) Log::Write("koop: Mitspieler wechselt zu Teamplatz %u", (unsigned)c.move - SWAP + 1);
+        if (s_since && (act ? ApplyAction(client, act) : Apply(client, c))) {
+            if (act) Log::Write("koop: Mitspieler waehlt im Kampfmenue %08lX", (unsigned long)act);
+            else if (c.move >= SWAP) Log::Write("koop: Mitspieler wechselt zu Teamplatz %u", (unsigned)c.move - SWAP + 1);
             else Log::Write("koop: Mitspieler waehlt Attacke %u, Ziel %u", (unsigned)c.move + 1, (unsigned)c.target);
             Lock l(s_m);
             s_open = false;
@@ -718,6 +776,7 @@ void HookBattleModule() {
     if (s_hooked) for (u32 at : next)
         if (R32(at) != base + OFF_NEXT || !SafePatch::Code32(at, (u32)NextHook)) Log::Write("koop: naechstes Pokemon bleibt KI (%08lX)", (unsigned long)at);
     if (s_hooked) CoopMirror::HostModule(base);
+    Log::Write("koop: EP im Kampf %s", exp && s_hooked && CoopMirror::HookTeach(base) && HookLiveExp(base) ? "an" : "AUS");
     Log::Write("koop: Kampfmodul bei %08lX, Steuerung durch den Mitspieler %s", (unsigned long)base, s_hooked ? "an" : "AUS");
 }
 
@@ -725,6 +784,13 @@ void OnChoice(const Choice &c) {
     Lock l(s_m);
     if (!s_run || !s_open || s_answered || c.id != s_id) return;
     s_choice = c;
+    s_action = 0;
+    s_answered = true;
+}
+void OnAction(const Action &a) {
+    Lock l(s_m);
+    if (!s_run || !s_open || s_answered || a.id != s_id || !a.act) return;
+    s_action = a.act;
     s_answered = true;
 }
 

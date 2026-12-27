@@ -27,15 +27,20 @@ typedef u32 (*F6)(u32, u32, u32, u32, u32, u32);
 
 // ---- Spiel
 static CoopFight::Native N;
-static u32  fCallNew, fSetupNew, fSetupFree, fAfterBattle, fRandom;
+static u32  fCallNew, fSetupNew, fSetupFree, fAfterBattle, fRandom, fAnim, fBagSub;
 static bool s_ok = false;
 static bool s_early = false;                                 // Host legt den Startwert selbst fest, der Gast kann sofort laden
 static u32 RandomHook(u32 state);
+static u32 AnimHook(u32 config);
+static bool s_animOk = false;
+static u32 s_unused = 0;
 // ---- DllBattle.cro (Abstand vom Anfang des Moduls)
 static const u32 OFF_GLOBALS = 0x15A00, OFF_PAYLOAD = 0x7A960;
 static const u32 OFF_RECORD = 0xBF88, SLOT_RECORD = 0xDBD4C, SLOT_RECORD_REPLAY = 0xDBD5C;    // Befehl "Eingaben aufzeichnen"
 static const u32 OFF_REPLAY = 0xE5C0;                        // Wiedergabe: naechste Eingabe eines Teilnehmers lesen
 static const u32 SLOT_REPLAY[4] = { 0xDBCB4, 0xDBCEC, 0xDBD08, 0xDBD24 };   // Zug, naechstes Pokemon (2x), Rest
+static const u32 OFF_MENU[3] = { 0xD8D8, 0x751F4, 0x11158 };                // dieselben Fragen, wie sie ein Spieler am Geraet bekommt
+static const u32 OFF_BAR = 0x72E90, SLOT_ISREPLAY = 0xE57BC + 0xD8, OFF_ISREPLAY = 0xD24B4;   // Wiedergabe-Leiste / "ist Wiedergabe?" der Anzeige
 static const u32 OFF_TEACH = 0x514C;                         // Anzeige "will Attacke lernen", mit Rueckfragen
 static const u32 kReplay[4] = { 0xE92D41F0, 0xE1A04000, 0xE24DD008, 0xE5910000 };
 static const u32 kRecord[4] = { 0xE92D40F8, 0xE1A05000, 0xE1A0100D, 0xE5900054 };
@@ -62,6 +67,8 @@ bool Resolve() {
         { &fSetupNew,    0x001D6E0C, "SetupNew",    { 0xE92D47F0, 0xE24DD008, 0xE1A04000, 0xE1A08001, 0xE5900050 } },
         { &fSetupFree,   0x001D7C0C, "SetupFree",   { 0xE92D41F0, 0xE3A04000, 0xE1A05000, 0xE1A08004, 0xE0856104 } },
         { &fAfterBattle, 0x00367D14, "AfterBattle", { 0xE92D4010, 0xE1A04000, 0xE3A000F1, 0, 0xE59F0014 } },
+        { &fAnim,        0x004EA078, "Animation",   { 0xE5900004, 0xE1A00E00, 0xE1A00FA0, 0xE12FFF1E, 0xE5900004 } },
+        { &fBagSub,      0x004635C8, "BagSub",      { 0xE92D40F8, 0xE1A05002, 0xE1A06000, 0xE1A04001, 0xE1A0200D } },
         { &fRandom,      0x001122EC, "Random",      { 0xE92D4070, 0xE1A04000, 0, 0xE1A05000, 0xE1A01000 } },
     };
     s_ok = CoopFight::GetNative(N);
@@ -70,6 +77,7 @@ bool Resolve() {
         if (!*r.fn) { s_ok = false; Log::Write("bild: %s passt nicht", r.name); }
     }
     if (s_ok && !s_early) s_early = CoopFight::Jump(fRandom, (u32)RandomHook, g_coopRandomGo);
+    if (s_ok && !s_animOk) s_animOk = CoopFight::Jump(fAnim, (u32)AnimHook, s_unused);
     Log::Write("bild: gemeinsames Kampfbild %s%s", s_ok ? "bereit" : "AUS", s_ok && !s_early ? " (Startwert erst spaeter)" : "");
     return s_ok;
 }
@@ -216,6 +224,8 @@ static u32 RecordHook(u32 client, u32 *seq) {
 static u32 GuestTeach(u32 client, u32 *step, u32 mon);
 static bool s_run = false;                                   // Gast: Kampfbild laeuft
 static u32 TeachHook(u32 client, u32 *step, u32 mon) {
+    // Pokemon des Mitspielers mit vier Attacken: im Kampf nicht fragen, bei beiden gleich. Er entscheidet danach wie bisher.
+    if (R8(mon + 0x19) >= 6 && R8(mon + 0x19) < 12 && *step == (u32)TEACH_ASK && (s_run || CoopFight::Running())) { *step = TEACH_NEXT; return 0; }
     if (s_run) return GuestTeach(client, step, mon);
     if (!s_host) return CoopTeachOrig(client, step, mon);
     u32 before = *step, poke = R32(mon);
@@ -232,7 +242,8 @@ static u32 TeachHook(u32 client, u32 *step, u32 mon) {
     return r;
 }
 
-static bool HookTeach(u32 base) {
+bool HookTeach(u32 base) {
+    if (R32(base + OFF_TEACH) == 0xE51FF004) return true;    // schon geschehen
     return GameAddr::Match(base + OFF_TEACH, kTeach, 4) && CoopFight::Jump(base + OFF_TEACH, (u32)TeachHook, g_coopTeachGo);
 }
 static bool Slot(u32 at, u32 old, u32 to) { return R32(at) == old && SafePatch::Code32(at, to) && R32(at) == to; }
@@ -288,7 +299,11 @@ static bool      s_done = false;
 static volatile u32 s_waitAt = 0;                            // wann zuletzt auf den Host gewartet wurde
 static u32       s_config[0x40 / 4];                          // Einstellungen fuer diesen Kampf
 static u32       s_status[0x180 / 4];                        // "wer spielt": der Host. Muss den ganzen Kampf leben
-static bool      s_told = false;
+static bool      s_told = false, s_sawAll = false;
+static bool      s_menuOk = false;                           // Anzeige ist wie im gewoehnlichen Kampf aufgebaut
+static enum { M_OFF, M_OPEN, M_SEND } s_menu = M_OFF;
+static bool      s_menuEnd = false;                          // muss zu: der Host hat ohne uns weitergemacht
+static u32       s_menuSeq = 0, s_menuAct = 0;
 
 static u32 Now32() { return (u32)osGetTime(); }
 static void Break(const char *why) { if (!s_broken) Log::Write("bild: endet: %s", why); s_broken = true; }
@@ -433,7 +448,7 @@ bool Start(u32 gs, const Team &own) {
         Break("Kampf liess sich nicht vorbereiten");
         return false;
     }
-    s_base = 0; s_done = false; s_told = false; s_waitAt = 0;
+    s_base = 0; s_done = false; s_told = false; s_sawAll = false; s_menuOk = false; s_menu = M_OFF; s_waitAt = 0;
     s_ev = ev; s_run = true;
     ((F2)N.push)(R32(gs + 0x18), ev);
     Log::Write("bild: Kampf #%u startet (Trainer %u / %u, %u + %u gegen %u + %u)", (unsigned)h.id, (unsigned)h.trainer[0], (unsigned)h.trainer[1],
@@ -441,11 +456,69 @@ bool Start(u32 gs, const Team &own) {
     return true;
 }
 
+bool Watching() { return s_run; }
+bool HasMenu() { return s_run && s_base && s_menuOk && !s_broken && !s_over; }
+bool KeysOurs() { return Playing() && s_menu != M_OPEN; }
+bool SawAll() { bool r = s_sawAll; s_sawAll = false; return r; }   // gilt fuer genau ein Ergebnis
+
 static bool GiveUp() { return s_broken || s_over || !FighterHere(); }
 
 // Naechste Eingabe eines Teilnehmers. Ist sie noch nicht da, warten wir (0 = naechstes Bild wieder); das Spiel haette sonst
 // "Aufzeichnung zu Ende" gemeldet. Genau das lassen wir es tun, wenn nichts mehr kommt.
-static u32 ReplayHook(u32 client, u32 *seq) {
+//
+// Teilnehmer 2 ist der Gast selbst: solange seine Eingabe noch fehlt, bekommt er das echte Kampfmenue. Die Anzeige gehoert in
+// einer Wiedergabe Teilnehmer 0. Sie fragt immer ueber +0x10, wessen Team sie zeigen soll, und wird so lange ausgeliehen. Die
+// Rechnung steht in dieser Zeit still (sie wartet auf genau diese Eingabe). Was er waehlt, geht an den Host; gespielt wird erst,
+// was dann in der Aufzeichnung steht.
+static bool Menu(u32 client, int kind, bool end) {           // true = noch beschaeftigt oder wartet auf den Host
+    u32 mm = R32(client), view = R32(mm + 0x14);
+    if (s_menu == M_OFF) {
+        if (end || kind > 2 || !Ok(view, 0x20)) return false;
+        s_menu = M_OPEN; s_menuSeq = 0; s_menuEnd = false; s_menuAct = 0;
+        for (int i = 0; i < 4; i++) W32(client + 0xF4 + i * 4, 0);
+        W32(view + 0x10, client);
+        W8(mm + 0x815, 2);
+        CoopKeys::Pulse(false);
+    }
+    if (s_menu == M_OPEN) {
+        if (end) {                                           // wie eine abgelaufene Bedenkzeit im Kampf gegen andere Spieler
+            if (!s_menuEnd) Log::Write("bild: Menue wird geschlossen");
+            s_menuEnd = true;
+            *(volatile u16 *)(client + 0xB4) = 1;
+            W8(client + 0x96, 1);
+        }
+        W32(client + 0xC8, view);
+        u32 r = ((ClientFn)(s_base + OFF_MENU[kind]))(client, &s_menuSeq);
+        W32(client + 0xC8, 0);
+        if (!r) return true;
+        s_menuAct = R32(client + 0xF4);
+        u32 what = s_menuAct & 0xF;
+        if (s_menuEnd || !(kind ? what == ACT_SWAP : what == ACT_FIGHT || what == ACT_ITEM || what == ACT_SWAP)) s_menuAct = 0;
+        if (s_menuEnd) { *(volatile u16 *)(client + 0xB4) = 0; W8(client + 0x96, 0); }
+        s_menu = M_SEND;
+        Log::Write("bild: im Menue gewaehlt: %08lX", (unsigned long)s_menuAct);
+    }
+    if (!end) {
+        if (s_menuAct && SendAction(s_menuAct, kind != 0)) { Log::Write("bild: Auswahl geschickt"); s_menuAct = 0; }
+        s_waitAt = Now32();
+        return true;
+    }
+    W32(view + 0x10, R32(mm + 0x828));
+    W8(mm + 0x815, 0);
+    s_menu = M_OFF;
+    CoopKeys::Pulse(true);
+    return false;
+}
+
+// Eigenes Item wurde eingesetzt: aus dem eigenen Beutel nehmen (im Wiedergabe-Modus laesst das Spiel das aus)
+static void UseItem(u32 mm, u16 item) {
+    u32 info = R32(Globals(s_base) + 0x5C), bag = R32(R32(mm + 0x10) + 0x80);
+    if (!item || ((F3)N.itemInfo)(info, item, 0x12) == 1) return;                // wird nicht verbraucht
+    ((u32 (*)(u32, u32, u32, u32))fBagSub)(bag, item, 1, R32(mm));
+    Log::Write("bild: Item %u verbraucht", (unsigned)item);
+}
+
+static u32 Replay(u32 client, u32 *seq, int kind) {
     ClientFn orig = (ClientFn)(s_base + OFF_REPLAY);
     if (!s_run || *seq != 0 || (R8(client + 0x9F) & 0xA0)) return orig(client, seq);
     u32 rd = R32(client + 0x1C), who = R8(client + 0x90);
@@ -457,12 +530,23 @@ static u32 ReplayHook(u32 client, u32 *seq) {
             W32(rd + 4, s_recLen | (R32(rd + 4) & 0x80000000));
         }
     }
-    if (!s_broken && RecordReady((const u8 *)R32(rd), R32(rd + 8 + who * 4), R32(rd + 4) & 0x7FFFFFFF, (u8)who)) return orig(client, seq);
+    bool ready = !s_broken && RecordReady((const u8 *)R32(rd), R32(rd + 8 + who * 4), R32(rd + 4) & 0x7FFFFFFF, (u8)who);
+    if (who == 2 && s_menuOk && Menu(client, kind, ready || GiveUp())) return 0;
+    if (ready) {
+        u32 r = orig(client, seq);
+        u32 act = who == 2 && !kind && R32(client + 0xAC) >= 4 ? R32(R32(client + 0xA8)) : 0;
+        if ((act & 0xF) == ACT_ITEM) UseItem(R32(client), ActItem(act));
+        return r;
+    }
     if (!GiveUp()) { s_waitAt = Now32(); return 0; }
     if (!(R32(rd + 4) >> 31)) Log::Write("bild: keine weiteren Eingaben (%s)", s_broken ? "abgewichen" : s_over ? "beim Host vorbei" : "Mitspieler weg");
     W32(rd + 4, R32(rd + 4) | 0x80000000);                   // Zeichen des Spiels fuer "hier ist Schluss"
     return orig(client, seq);
 }
+
+template <int K> static u32 ReplayHook(u32 client, u32 *seq) { return Replay(client, seq, K); }
+static u32 (*const kReplayHook[4])(u32, u32 *) = { ReplayHook<0>, ReplayHook<1>, ReplayHook<2>, ReplayHook<3> };
+static u32 NotReplay(u32) { return 0; }
 
 // Dieselbe Stelle, an der der Host seinen Stand geschickt hat: vergleichen
 static u32 CompareHook(u32 client, u32 *) {
@@ -506,19 +590,33 @@ static u32 GuestTeach(u32 client, u32 *step, u32 mon) {
     return 0;
 }
 
-void GuestFrame() {
+static void HookGuest(bool early) {
     if (!s_run || s_done || s_base || s_told) return;
     u32 base = CoopFight::BattleModule();
     if (!base || !Ok(base + OFF_REPLAY, 0x10) || R32(base + OFF_REPLAY) != kReplay[0]) return;
     u32 first = R32(base + SLOT_REPLAY[0]);
     if (first != base + OFF_REPLAY) return;                  // wird gerade noch eingerichtet
-    bool ok = GameAddr::Match(base + OFF_REPLAY, kReplay, 4) && HookTeach(base);
+    bool ok = GameAddr::Match(base + OFF_REPLAY, kReplay, 4) && HookTeach(base) && CoopFight::HookLiveExp(base);
     s_base = base;
-    for (int i = 0; i < 4; i++) ok = ok && Slot(base + SLOT_REPLAY[i], base + OFF_REPLAY - (i ? 4 : 0), (u32)ReplayHook);
+    for (int i = 0; i < 4; i++) ok = ok && Slot(base + SLOT_REPLAY[i], base + OFF_REPLAY - (i ? 4 : 0), (u32)kReplayHook[i]);
     ok = ok && Slot(base + SLOT_RECORD_REPLAY, 0, (u32)CompareHook);
     if (!ok) { s_told = true; Break("Kampfmodul passt nicht"); }
+    // Echtes Menue: nur, wenn die Anzeige noch nicht aufgebaut ist. Keine Wiedergabe-Leiste, und fuer die Anzeige ein gewoehnlicher Kampf
+    static const u32 kMenu[3][2] = { { 0xE92D4070, 0xE1A04000 }, { 0xE3A02000, 0xE1A00000 }, { 0xE3A02001, 0xEA019026 } };
+    bool menu = ok && early && R32(base + OFF_BAR - 8) == 0xE5D0004B && R32(base + OFF_BAR) == 0x1A000005;
+    for (int i = 0; i < 3; i++) menu = menu && R32(base + OFF_MENU[i]) == kMenu[i][0] && R32(base + OFF_MENU[i] + 4) == kMenu[i][1];
+    s_menuOk = menu && Slot(base + SLOT_ISREPLAY, base + OFF_ISREPLAY, (u32)NotReplay) && SafePatch::Code32(base + OFF_BAR, 0xEA000005);
+    s_menu = M_OFF;
+    Log::Write("bild: echtes Kampfmenue %s", s_menuOk ? "an" : early ? "AUS" : "AUS (zu spaet)");
     CoopKeys::Pulse(true);
     Log::Write("bild: Wiedergabe %s", ok ? "haengt am Host" : "AUS");
+}
+
+void GuestFrame() { HookGuest(false); }
+// Erste Frage des Kampfmoduls nach unseren Einstellungen: es ist da, hat aber noch nichts aufgebaut. Sonst wie das Original.
+static u32 AnimHook(u32 config) {
+    if (s_run && config == (u32)s_config) HookGuest(true);
+    return R32(config + 4) >> 3 & 1;
 }
 
 bool Finish(u32 ev, u32 gs) {
@@ -529,7 +627,8 @@ bool Finish(u32 ev, u32 gs) {
     ((F1)fSetupFree)(ev + EV_SETUP);
     W8(ev + 0x28, 0);
     W32(ev + 0x18, 6);                                       // Karte wieder einblenden, Musik zurueck
-    s_done = true; s_base = 0;
+    s_done = true; s_base = 0; s_menuOk = false; s_menu = M_OFF;
+    s_sawAll = !s_broken && s_checked && s_checked == s_nCheck;
     CoopKeys::Pulse(false);
     Log::Write("bild: Kampf zu Ende (%lu Runden verglichen%s)", (unsigned long)s_checked, s_broken ? ", abgebrochen" : "");
     return true;

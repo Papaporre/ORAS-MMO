@@ -317,13 +317,14 @@ static void Arrive(u64 now, u8 &tell) {
 }
 
 // Laeuft das Kampfbild, erscheint die Auswahl erst, wenn es bei der Runde angekommen ist (spaetestens 25 s vor Schluss)
-static bool PickShown(u64 now) { return s_pick.State() != Picker::P_OFF && (!CoopMirror::Behind() || s_pickUntil < now + 25000); }
+// Mit dem echten Kampfmenue erscheint sie gar nicht.
+static bool PickShown(u64 now) { return s_pick.State() != Picker::P_OFF && !CoopMirror::HasMenu() && (!CoopMirror::Behind() || s_pickUntil < now + 25000); }
 
 // Solange das Kampffenster offen ist, gehoeren alle Tasten ihm. Danach bleibt die Sperre, bis alles losgelassen ist: sonst
 // gilt das A, mit dem der Gast bestaetigt, im Spiel als neuer Druck und spricht die naechste Figur an.
 static void KeyLock() {
     bool open;
-    { Lock l(s_mutex); open = PickShown(osGetTime()) || s_forget.State() != Forget::F_OFF || CoopMirror::Playing(); }
+    { Lock l(s_mutex); open = PickShown(osGetTime()) || s_forget.State() != Forget::F_OFF || CoopMirror::KeysOurs(); }
     bool want = open || (CoopKeys::Locked() && (Controller::GetKeysDown() != 0 || Touch::IsDown()));
     if (want != CoopKeys::Locked()) {
         CoopKeys::Set(want);
@@ -359,7 +360,8 @@ static void ApplyResult(u32 gs) {
     if (n < 0) { Lock l(s_mutex); s_haveResult = true; return; }            // Team gerade nicht lesbar: naechstes Bild
     Lock l(s_mutex);
     memcpy(s_gains, g, sizeof(s_gains));
-    s_nGains = n; s_healed = x.healed; s_gainsAt = osGetTime();
+    s_nGains = CoopMirror::SawAll() ? 0 : n;                // im Kampf schon alles gesehen: kein zweites Fenster
+    s_healed = x.healed; s_gainsAt = osGetTime();
     s_extra = x; s_learnAt = 0; s_forgot = -1; s_forget.Stop();
 }
 
@@ -395,6 +397,15 @@ bool GrowFrame(u32 gs, u64 now) {
     s_extra.misses = s_extra.grown = 0;
     return false;
 }
+bool SendAction(u32 act, bool must) {
+    Lock l(s_mutex);
+    if (s_pick.State() == Picker::P_OFF || s_pick.Must() != must || !s_blobTo) return false;     // der Host hat (noch) nicht gefragt
+    Action a = { s_pick.View().id, must, {}, act };
+    if (!s_out.Put(B_ACTION, &a)) return false;
+    s_pick.Stop();
+    return true;
+}
+
 bool WatchFrame(u64 now) { return CoopMirror::WantStart(now); }
 void Watch(u32 gs) {
     if (!CoopMirror::Start(gs, s_ownTeam)) Toast("Kampfbild geht hier nicht", "", "Du waehlst trotzdem mit");
@@ -547,7 +558,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 8b (gemeinsames Kampfbild, startet sofort mit), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 8c (echtes Kampfmenue, Items und EP im Kampf fuer den Mitspieler), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
@@ -631,6 +642,7 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
             if (id != s_inFrom) { s_in.Clear(); s_inFrom = id; }
             u8 kind = s_in.Feed(f);
             if (kind == B_CHOICE) { Choice c; memcpy(&c, s_in.Data(), sizeof(c)); if (id == s_blobTo) CoopFight::OnChoice(c); }
+            else if (kind == B_ACTION) { Action a; memcpy(&a, s_in.Data(), sizeof(a)); if (id == s_blobTo) CoopFight::OnAction(a); }
             else if (kind) OnBlob(id, kind, s_in.Data(), now);
         } else if (p.btype == 1) {
             if (s_logic.OnYes(id, now)) Log::Write("koop: J%u sagt ja", (unsigned)id);
@@ -806,7 +818,7 @@ bool Draw(const Screen &top, u64 now) {
     prev = down;
 
     Picker &view = s_pickView;
-    bool pick;
+    bool pick, hurry = false;
     int left = 0;
     static const struct { u32 key; Picker::Pad pad; } kPad[] = { { Key::DPadUp, Picker::UP }, { Key::DPadDown, Picker::DOWN },
         { Key::DPadLeft, Picker::LEFT }, { Key::DPadRight, Picker::RIGHT }, { Key::A, Picker::OK }, { Key::B, Picker::BACK }, { Key::X, Picker::OTHER } };
@@ -825,7 +837,9 @@ bool Draw(const Screen &top, u64 now) {
             Log::Write("koop: Auswahl geschickt: %s %u, Ziel %u", c.move >= SWAP ? "Teamplatz" : "Attacke", (unsigned)(c.move & (SWAP - 1)) + 1, (unsigned)c.target);
         }
         pick = PickShown(now);
-        if (pick) { view = s_pick; left = s_pickUntil > now ? (int)((s_pickUntil - now) / 1000) : 0; }
+        if (s_pick.State() != Picker::P_OFF) left = s_pickUntil > now ? (int)((s_pickUntil - now) / 1000) : 0;
+        hurry = !pick && s_pick.State() != Picker::P_OFF && CoopMirror::HasMenu() && left <= 20;
+        if (pick) view = s_pick;
     }
     s_pickLeft = left;
     s_pickBelow = pick && CoopMirror::Playing();
@@ -925,6 +939,7 @@ bool Draw(const Screen &top, u64 now) {
                 } else snprintf(a, sizeof(a), "L halten: zurueck zu deinem Ort");
             } else lSince = 0;
         }
+        if (!a[0] && hurry) { snprintf(a, sizeof(a), "Noch %d s, dann waehlt die KI", left); edge = Color(255, 122, 89); }
         if (!a[0] && s_guestFight && !CoopMirror::Playing()) snprintf(a, sizeof(a), CoopMirror::Active() ? "Kampf wird geladen: bleib kurz stehen" : "Doppelkampf laeuft, gleich bist du dran");
         if (!a[0] && CoopFight::Choosing(left)) snprintf(a, sizeof(a), "%s ist dran ... %d s", s_partnerName, left);
         if (!a[0] && s_toast[0]) {
