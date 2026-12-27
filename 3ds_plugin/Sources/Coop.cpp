@@ -365,22 +365,22 @@ bool GrowFrame(u32 gs, u64 now) {
         else s_learnAt++;
         return false;
     }
-    if (CoopFight::CanEvolve(gs, s_extra.grownKey, s_extra.grown)) return true;
+    if (CoopFight::CanEvolve(gs, s_extra.grownMon, s_extra.grown)) return true;
     Lock l(s_mutex);
     s_extra.misses = s_extra.grown = 0;
     return false;
 }
 void Evolve(u32 gs) {
-    u32 keys[TEAM_MAX];
+    CoopFight::Ref mons[TEAM_MAX];
     int n;
     {
         Lock l(s_mutex);
         n = s_extra.grown;
-        memcpy(keys, s_extra.grownKey, sizeof(keys));
+        memcpy(mons, s_extra.grownMon, sizeof(mons));
         s_extra.misses = s_extra.grown = 0;                 // nur einmal: bricht der Spieler ab, fragt das Spiel beim naechsten Level
         s_nGains = 0;
     }
-    CoopFight::Evolve(gs, keys, n);
+    CoopFight::Evolve(gs, mons, n);
 }
 
 bool GameFrame(bool free, u16 zone, u64 now) {

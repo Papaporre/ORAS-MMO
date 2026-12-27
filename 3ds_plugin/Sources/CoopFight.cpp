@@ -31,6 +31,9 @@ static u32 fHeap, fNew, fDelete, fPartyNew, fPartyFree, fPartyAdd, fPartyClear, 
            fGetItem, fSetItem, fItemInfo, fSetMove, fEvBase, fPush, fFadeOut, fFadeIn, fMusic, fMusicBack, fPlace, fEvolves;
 static bool s_evoOk = false;
 static bool s_ok = false;
+static Ref  s_sentMon[TEAM_MAX];                             // Gast: welche Pokemon er dem Host geschickt hat
+static int  s_pals = 0;                                      // Host: so viele kaempfen mit
+static u8   s_palIndex[TEAM_MAX];                            // ... und das wievielte der geschickten sie sind
 static u32  s_key[TEAM_MAX];                                 // Pokemon des Mitspielers im laufenden Kampf
 
 static bool MakeEventTables();
@@ -115,7 +118,12 @@ bool ReadTeam(u32 gs, Team &t) {
     u32 own = s_ok ? OwnParty(gs) : 0;
     if (!own) return false;
     for (int i = 0; i < Count(own) && t.count < TEAM_MAX; i++)
-        if (CanFight(Mon(own, i))) ((F2)fPkSave)(R32(Mon(own, i) + 0xC), (u32)t.poke[t.count++]);
+        if (CanFight(Mon(own, i))) {
+            u8 *p = t.poke[t.count];
+            ((F2)fPkSave)(R32(Mon(own, i) + 0xC), (u32)p);
+            memcpy(&s_sentMon[t.count].key, p, 4);
+            s_sentMon[t.count++].slot = (u8)i;
+        }
     return t.count > 0;
 }
 
@@ -123,7 +131,7 @@ static u8 Percent(u32 hp, u32 max) { return !hp || !max ? 0 : hp >= max ? 100 : 
 static u32 MoveAt(u32 acc, int i) { return ((F2)fMove)(acc, (u32)i) & 0xFFFF; }
 
 // EP gutschreiben. Level fuer Level, damit keine Attacke uebersprungen wird; am Ende gilt die genaue Summe.
-static void AddExp(u32 mon, u32 acc, Gain &g, u32 key, Extra &x) {
+static void AddExp(u32 mon, u32 acc, Gain &g, const Ref &ref, Extra &x) {
     u32 before = ((F1)fExp)(acc), total = before + g.exp;
     ((F2)fSetExp)(mon, total);                               // rechnet Level und Werte neu, hoechstens Level 100
     int to = (int)(((F1)fLevel)(mon) & 0xFF);
@@ -136,19 +144,22 @@ static void AddExp(u32 mon, u32 acc, Gain &g, u32 key, Extra &x) {
             u16 waza[2] = {};
             u32 what = ((F3)fLearn)(mon, (u32)&seq, (u32)waza);   // 0 gelernt, 1 kein Platz, 2 kann es schon, 3 fertig
             if (what == 0) g.learned = waza[0];
-            else if (what == 1) { g.missed = waza[0]; if (x.misses < 8) x.miss[x.misses++] = Missed{ key, waza[0] }; }
+            else if (what == 1) { g.missed = waza[0]; if (x.misses < 8) x.miss[x.misses++] = Missed{ ref, waza[0] }; }
             else if (what != 2) break;
         }
     }
     ((F2)fSetExp)(mon, total);
 }
 
-// Pokemon an seiner Verschluesselungszahl wiederfinden (die ersten vier Bytes sind nie verschluesselt). 0 = nicht im Team
-static u32 ByKey(u32 own, u32 key) {
-    for (int i = 0; i < Count(own); i++) {
-        u32 a = R32(Mon(own, i) + 0xC), raw = R32(a + 8);
-        if (Ok(raw) && R32(raw) == key && (((F1)fSpecies)(a) & 0xFFFF)) return Mon(own, i);
-    }
+// Pokemon im eigenen Team wiederfinden: zuerst auf seinem Platz, sonst (umsortiert) an der Verschluesselungszahl; die ersten
+// vier Bytes sind nie verschluesselt. Die Zahl allein reicht nicht: selbst erstellte Pokemon haben oft alle dieselbe oder 0.
+static bool Is(u32 own, int i, u32 key) {
+    u32 a = R32(Mon(own, i) + 0xC), raw = R32(a + 8);
+    return Ok(raw) && R32(raw) == key && (((F1)fSpecies)(a) & 0xFFFF);
+}
+static u32 Find(u32 own, const Ref &r) {
+    if (r.slot < Count(own) && Is(own, r.slot, r.key)) return Mon(own, r.slot);
+    for (int i = 0; i < Count(own); i++) if (Is(own, i, r.key)) return Mon(own, i);
     return 0;
 }
 
@@ -159,7 +170,9 @@ int Apply(u32 gs, const Outcome &r, Gain *out, Extra &x) {
     int n = 0;
     for (int k = 0; k < r.count && k < TEAM_MAX; k++) {
         const ResultMon &m = r.mon[k];
-        u32 mon = ByKey(own, m.key);
+        Ref ref = { m.key, 0xFF };
+        if (m.index < TEAM_MAX && s_sentMon[m.index].key == m.key) ref = s_sentMon[m.index];
+        u32 mon = Find(own, ref);
         if (!mon) { Log::Write("koop: Pokemon %08lX nicht mehr im Team", (unsigned long)m.key); continue; }
         u32 acc = R32(mon + 0xC);
         Gain &g = out[n++];
@@ -171,9 +184,9 @@ int Apply(u32 gs, const Outcome &r, Gain *out, Extra &x) {
             if (m.move[i] && MoveAt(acc, j) == m.move[i]) ((F3)fSetPp)(mon, (u32)j, m.pp[i]);
         for (int i = 0; i < 6; i++) if (m.ev[i])              // Grenzen (252 / 510) prueft das Spiel
             ((F3)fSetEv)(mon, (u32)i, (((F2)fEv)(mon, (u32)i) & 0xFF) + m.ev[i]);
-        if (m.exp && g.from < 100) AddExp(mon, acc, g, m.key, x);
+        if (m.exp && g.from < 100) AddExp(mon, acc, g, ref, x);
         g.to = (u8)((F1)fLevel)(mon);
-        if (g.to > g.from) x.grownKey[x.grown++] = m.key;
+        if (g.to > g.from) x.grownMon[x.grown++] = ref;
         if (m.itemGone && ((F1)fGetItem)(mon)) { Log::Write("koop: Item %u ist verbraucht", (unsigned)((F1)fGetItem)(mon)); ((F2)fSetItem)(mon, 0); }
         u32 max = ((F1)fMaxHp)(acc) & 0xFFFF, hp = m.hp;
         if (hp && max > m.hpMax) hp += max - m.hpMax;         // Zuwachs beim Aufleveln
@@ -181,7 +194,8 @@ int Apply(u32 gs, const Outcome &r, Gain *out, Extra &x) {
         ((F2)fSetHp)(mon, hp);
         ((F2)fSetSick)(acc, hp ? m.sick : 0);
         g.hp = Percent(hp, max);
-        Log::Write("koop: Pokemon %u: +%lu EP, Level %u, KP %u%%", (unsigned)g.species, (unsigned long)g.exp, (unsigned)g.to, (unsigned)g.hp);
+        Log::Write("koop: Pokemon %u (Platz %u, %08lX): +%lu EP, Level %u auf %u, KP %u%%", (unsigned)g.species, (unsigned)ref.slot + 1,
+                   (unsigned long)m.key, (unsigned long)g.exp, (unsigned)g.from, (unsigned)g.to, (unsigned)g.hp);
     }
     // Niemand mehr kampffaehig: alle heilen, wie nach einer Niederlage. Sonst stuende der Gast ohne Kaempfer in der Welt.
     bool any = false;
@@ -201,7 +215,7 @@ int Apply(u32 gs, const Outcome &r, Gain *out, Extra &x) {
 
 // ---- Neue Attacke bei vier belegten Plaetzen
 bool AskForget(u32 gs, const Missed &m, LearnView &v) {
-    u32 own = s_ok ? OwnParty(gs) : 0, mon = own ? ByKey(own, m.key) : 0;
+    u32 own = s_ok ? OwnParty(gs) : 0, mon = own ? Find(own, m.mon) : 0;
     if (!mon) return false;
     u32 acc = R32(mon + 0xC);
     memset(&v, 0, sizeof(v));
@@ -217,7 +231,7 @@ bool AskForget(u32 gs, const Missed &m, LearnView &v) {
     return true;
 }
 void Learn(u32 gs, const Missed &m, int slot) {
-    u32 own = s_ok ? OwnParty(gs) : 0, mon = own ? ByKey(own, m.key) : 0;
+    u32 own = s_ok ? OwnParty(gs) : 0, mon = own ? Find(own, m.mon) : 0;
     if (!mon || slot < 0 || slot >= MOVES) return;
     Log::Write("koop: Attacke %u statt %u gelernt", (unsigned)m.move, (unsigned)MoveAt(R32(mon + 0xC), slot));
     ((F3)fSetMove)(mon, (u32)slot, m.move);                  // setzt auch die AP der neuen Attacke
@@ -232,7 +246,7 @@ typedef u32 (*F5)(u32, u32, u32, u32, u32);
 static const u32 VT_AFTER = 0x005DF09C;                      // Ereignis nach dem Kampf: 1 loeschen, 2 darf, 3 Beginn, 4 Ablauf, 5 Ende
 static const u32 BGM_EVOLVE = 0x1002C;
 static u32 s_vtAfter[10], s_vtFrame[10];
-static u32 s_evoKeys[TEAM_MAX];
+static Ref s_evoMon[TEAM_MAX];
 static int s_nEvo = 0;
 
 static bool EvolvesNow(u32 gs, u32 own, u32 mon) {
@@ -241,9 +255,9 @@ static bool EvolvesNow(u32 gs, u32 own, u32 mon) {
     ((F3)fPlace)((u32)place, gs, 0);
     return (((F5)fEvolves)(mon, (u32)place, own, (u32)to, (u32)&route) & 0xFF) != 0;
 }
-bool CanEvolve(u32 gs, const u32 *keys, int n) {
+bool CanEvolve(u32 gs, const Ref *mons, int n) {
     u32 own = s_evoOk ? OwnParty(gs) : 0;
-    for (int i = 0; own && i < n; i++) { u32 mon = ByKey(own, keys[i]); if (mon && EvolvesNow(gs, own, mon)) return true; }
+    for (int i = 0; own && i < n; i++) { u32 mon = Find(own, mons[i]); if (mon && EvolvesNow(gs, own, mon)) return true; }
     return false;
 }
 
@@ -268,7 +282,7 @@ static u32 FrameMain(u32 ev, u32 gs) {
         u32 own = OwnParty(gs), after = own ? NewEvent(0x80, s_vtAfter + 2) : 0;
         if (after) {
             for (int i = 0; i < s_nEvo; i++) for (int k = 0; k < Count(own); k++)
-                if (Mon(own, k) == ByKey(own, s_evoKeys[i])) W8(after + 0x3C + k, 1);      // "ist aufgelevelt"
+                if (Mon(own, k) == Find(own, s_evoMon[i])) W8(after + 0x3C + k, 1);      // "ist aufgelevelt"
             ((F2)fPush)(events, after);
         }
         Log::Write("koop: Entwicklung %s", after ? "laeuft" : "abgebrochen");
@@ -287,11 +301,11 @@ static bool MakeEventTables() {
     s_vtFrame[2 + 4] = (u32)FrameMain;
     return true;
 }
-void Evolve(u32 gs, const u32 *keys, int n) {
+void Evolve(u32 gs, const Ref *mons, int n) {
     u32 ev = s_evoOk ? NewEvent(0x20, s_vtFrame + 2) : 0;
     if (!ev) return;
     s_nEvo = n < TEAM_MAX ? n : TEAM_MAX;
-    for (int i = 0; i < s_nEvo; i++) s_evoKeys[i] = keys[i];
+    for (int i = 0; i < s_nEvo; i++) s_evoMon[i] = mons[i];
     ((F2)fPush)(R32(gs + 0x18), ev);
     Log::Write("koop: Entwicklung beginnt");
 }
@@ -337,9 +351,12 @@ Built Build(u32 ev, u32 gs, const Team *team, const char *name) {
     memset(s_key, 0, sizeof(s_key));
     for (int i = 0; i < team->count && i < TEAM_MAX; i++) {
         ((F2)fPkLoad)(R32(Mon(pal, pals) + 0xC), (u32)team->poke[i]);
-        if (CanFight(Mon(pal, pals))) memcpy(&s_key[pals++], team->poke[i], 4);
+        if (!CanFight(Mon(pal, pals))) { Log::Write("koop: Pokemon %d des Mitspielers kann nicht kaempfen", i + 1); continue; }
+        memcpy(&s_key[pals], team->poke[i], 4);
+        s_palIndex[pals++] = (u8)i;
     }
     if (!pals) { FreeParty(pal); Log::Write("koop: Team des Mitspielers unbrauchbar"); return UNCHANGED; }
+    s_pals = pals;
     W8(pal + 0x18, (u8)pals);
     W8(pal + 0x19, 0);
     u32 palTr = Make(0x38, fTrNew, heap);
@@ -516,11 +533,11 @@ static u32 FinishHook(u32 mm) {
         for (int i = 0; i < R8(pal + 0x18) && i < 6 && r.count < TEAM_MAX; i++) {
             u32 p = R32(pal + i * 4);
             int m = R8(p + 0x19) - 6;
-            if (m < 0 || m >= TEAM_MAX || !s_key[m]) continue;
+            if (m < 0 || m >= s_pals) continue;
             ResultMon &o = r.mon[r.count++];
             const ExpRow &g = s_gain[m];
             static const u8 order[6] = { 0, 1, 2, 4, 5, 3 };  // Tabelle -> Reihenfolge der Schreibfunktion (Init zuletzt)
-            o.key = s_key[m]; o.exp = g.exp;
+            o.key = s_key[m]; o.index = s_palIndex[m]; o.exp = g.exp;
             for (int k = 0; k < 6; k++) o.ev[k] = (u8)(g.ev[order[k]] > 252 ? 252 : g.ev[order[k]]);
             o.hp = R16(p + 0x10); o.hpMax = R16(p + 0xE);
             o.sick = o.hp ? (u8)((F1)(s_base + OFF_SICK))(p) : 0;
@@ -528,6 +545,8 @@ static u32 FinishHook(u32 mm) {
             u32 had = ((F1)fGetItem)(R32(p)) & 0xFFFF, info = R32(R32(s_base + OFF_GLOBALS) + 0x5C);
             o.itemGone = had && R16(p + 0x12) != had && ((F3)fItemInfo)(info, had, 0x11) != 0;
             for (int k = 0; k < MOVES; k++) { o.move[k] = R16(p + 0x116 + k * 14); o.pp[k] = R8(p + 0x118 + k * 14); }
+            Log::Write("koop: Endstand Pokemon %u (%08lX): +%lu EP, KP %u/%u", (unsigned)R16(p + 0xC), (unsigned long)o.key,
+                       (unsigned long)o.exp, (unsigned)o.hp, (unsigned)o.hpMax);
         }
         bool ok = SendBlob(B_RESULT, &r);
         Log::Write("koop: Endstand geschickt (%u Pokemon, EP %lu/%lu/%lu, %s)", (unsigned)r.count, (unsigned long)s_gain[0].exp,

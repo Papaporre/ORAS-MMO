@@ -40,7 +40,8 @@ struct Ask {                                    // Host -> Gast: du bist dran
 struct Choice { uint8_t id, move, target; };    // move ab SWAP: wechseln zu Teamplatz move - SWAP; target 0xFF = keins gewaehlt
 struct Over   { uint8_t id; };
 struct ResultMon {                              // was der Kampf mit einem Pokemon des Gastes gemacht hat
-    uint32_t key;                               // Verschluesselungszahl des Pokemon (bleibt immer gleich): daran erkennt er es
+    uint32_t key;                               // Verschluesselungszahl des Pokemon (bleibt immer gleich; darf 0 oder doppelt sein)
+    uint8_t  index;                             // das wievielte der geschickten Pokemon: der Gast weiss, von welchem Teamplatz es kam
     uint32_t exp;                               // gewonnene EP
     uint8_t  ev[6];                             // gewonnene Fleisspunkte: KP, Ang, Vert, SpA, SpV, Init
     uint16_t hp, hpMax;

@@ -29,15 +29,16 @@ bool Choosing(int &secondsLeft);                             // Host: der Mitspi
 
 // Gast, Spiel-Thread: Ergebnis des Kampfs auf das eigene Team anwenden (EP, Fleisspunkte, Level, neue Attacken, KP, AP, Status)
 struct Gain { u16 species, learned, missed; u32 exp; u8 from, to, hp; };   // learned/missed: Attacke, 0 = keine
-struct Missed { u32 key; u16 move; };                        // wollte gelernt werden, aber alle vier Plaetze sind voll
-struct Extra { int misses; Missed miss[8]; int grown; u32 grownKey[Coop::TEAM_MAX]; bool healed; };
+struct Ref { u32 key; u8 slot; };                            // Pokemon im eigenen Team: Verschluesselungszahl + Platz
+struct Missed { Ref mon; u16 move; };                        // wollte gelernt werden, aber alle vier Plaetze sind voll
+struct Extra { int misses; Missed miss[8]; int grown; Ref grownMon[Coop::TEAM_MAX]; bool healed; };
 int  Apply(u32 gs, const Coop::Outcome &r, Gain *out, Extra &x);           // Anzahl der Eintraege in out (hoechstens TEAM_MAX)
 
 struct LearnView { u16 species; u8 level; u16 move[Coop::MOVES]; };
 bool AskForget(u32 gs, const Missed &m, LearnView &v);        // true = der Spieler muss waehlen (freier Platz wird gleich genutzt)
 void Learn(u32 gs, const Missed &m, int slot);
-bool CanEvolve(u32 gs, const u32 *keys, int n);
-void Evolve(u32 gs, const u32 *keys, int n);                 // startet das Ereignis; vorher eigene Modelle entfernen
+bool CanEvolve(u32 gs, const Ref *mons, int n);
+void Evolve(u32 gs, const Ref *mons, int n);                 // startet das Ereignis; vorher eigene Modelle entfernen
 
 } // namespace CoopFight
 
