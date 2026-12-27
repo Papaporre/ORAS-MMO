@@ -144,7 +144,7 @@ static void PumpShare(u64 now) {                   // Netz-Thread: bei Aenderung
             if (!to || !s_share.Known() || s_out.Pending()) return;
             if (!s_shareOut.Pending() && (s_shareNew || !s_shareAt || now - s_shareAt > 20000)) {
                 Beaten b;
-                s_share.Make(Config::KoopHost(), b);
+                s_share.Make(Cfg::KoopHost(), b);
                 s_shareOut.Put(B_BEATEN, &b);
                 s_shareNew = false; s_shareAt = now;
             }
@@ -178,7 +178,7 @@ void ShareFrame(u32 gm, u32 mmm, bool free, u64 now) {
         u32 vt = *(volatile u32 *)ew;
         if (vt != kVt && vt != kVt + 8) { s_shareOk = false; Log::Write("koop: Trainer teilen aus (%08lX)", (unsigned long)vt); return; }
         checked = ew;
-        Log::Write("koop: Trainer teilen bereit (%s)", Config::KoopHost() ? "Host" : "Mitspieler");
+        Log::Write("koop: Trainer teilen bereit (%s)", Cfg::KoopHost() ? "Host" : "Mitspieler");
     }
     volatile u8 *flags = (volatile u8 *)(ew + EV_FLAGS);
     static u64 next = 0;
