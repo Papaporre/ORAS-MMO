@@ -49,5 +49,6 @@ int main() {
         CHECK(!g.Hold(1, 6000, o)); CHECK(g.Hold(1, 90000, o));
         Logic k; k.Arrived(5000); CHECK(k.Hold(1, 5000 + 60001, o));                              // zu spaet: normaler Kampf
     }
+    { Logic l; Out o; CHECK(l.Hold(2, 1000, o)); l.Refuse(); CHECK(!l.Hold(2, 1016, o)); l.Refuse(); CHECK(l.HostState() == Logic::H_IDLE); }   // verschiedene Bauten
     puts("alle Tests ok");
 }

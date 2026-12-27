@@ -106,7 +106,8 @@ static Sender   s_shareOut;
 static Receiver s_shareIn;
 static u8       s_shareTo = 0, s_shareFrom = 0;
 static bool     s_shareNew = false, s_shareGot = false, s_shareOk = true;
-static u64      s_shareAt = 0;
+static u64      s_shareAt[MAX_MMO_PLAYERS] = {};    // wann zuletzt an diesen Spieler geschickt; 0 = noch nie oder veraltet
+static int      s_shareCount = -1;
 static const u32 EVENTWORK_OFF = 0x13140, EV_FLAGS = 0x2F4, TRAINER_FLAG = 0x6CC;   // im Spielstand: Schalter der Ereignisse
 static const u32 MMM_LIST = 0x369C, MMM_COUNT = 0x36A0, MM_SIZE = 0xAB0;            // Figuren der Karte
 
@@ -133,22 +134,35 @@ static void PumpBlobs() {                          // Netz-Thread, je Durchlauf 
         UiSendRaw(MMO_PKT_EVENT_RESP, to, BLOB_BTYPE, f, m);
     }
 }
-static void PumpShare(u64 now) {                   // Netz-Thread: bei Aenderung, neuem Mitspieler und alle 20 Sekunden
-    char name[16];
-    u8 to = FindPartner(s_shareTo, name, sizeof(name));
+static void PumpShare(u64 now) {                   // Netz-Thread: an jeden Mitspieler, bei Aenderung und alle 20 Sekunden
     for (int i = 0; i < 2; i++) {
-        u8 f[FRAG];
+        u8 f[FRAG], to = 0;
+        if (!App::IsConnected()) return;
         {
             Lock l(s_mutex);
-            if (to != s_shareTo) { s_shareTo = to; s_shareOut.Clear(); s_shareAt = 0; }
-            if (!to || !s_share.Known() || s_out.Pending()) return;
-            if (!s_shareOut.Pending() && (s_shareNew || !s_shareAt || now - s_shareAt > 20000)) {
+            if (!s_share.Known() || s_out.Pending()) return;
+            if (s_shareNew) { s_shareNew = false; memset(s_shareAt, 0, sizeof(s_shareAt)); }
+            to = s_shareTo;
+        }
+        char name[16];
+        if (!to) for (u8 id = 1; id <= MAX_MMO_PLAYERS && !to; id++)
+            if (id != App::MyId() && (!s_shareAt[id - 1] || now - s_shareAt[id - 1] > 20000) && MMO::g_players.GetName(id, name, sizeof(name))) to = id;
+        if (!to) return;
+        {
+            Lock l(s_mutex);
+            if (!s_shareOut.Pending()) {
                 Beaten b;
                 s_share.Make(Cfg::KoopHost(), b);
+                int n = 0;
+                for (int k = 0; k < TRAINERS; k++) n += b.bits[k >> 3] >> (k & 7) & 1;
+                if (!s_shareAt[to - 1] || n != s_shareCount) Log::Write("koop: %d besiegte Trainer an J%u geschickt", n, (unsigned)to);
+                s_shareCount = n;
                 s_shareOut.Put(B_BEATEN, &b);
-                s_shareNew = false; s_shareAt = now;
+                s_shareTo = to;
+                s_shareAt[to - 1] = now;
             }
-            if (!s_shareOut.Next(f)) return;
+            if (!s_shareOut.Next(f)) { s_shareTo = 0; return; }
+            if (!s_shareOut.Pending()) s_shareTo = 0;
         }
         char m[20];
         memcpy(m, MAGIC, MAGIC_LEN);
@@ -200,8 +214,7 @@ void ShareFrame(u32 gm, u32 mmm, bool free, u64 now) {
     for (u32 i = 0; i < n; i++) {
         u32 mm = list + i * MM_SIZE;
         if (!(*(volatile u32 *)(mm + 4) & 1)) continue;
-        u16 type = *(volatile u16 *)(mm + 0x14);
-        int t = type == 2 || type == 0x14 ? TrainerOf(*(volatile u16 *)(mm + 0x18)) : -1;
+        int t = TrainerOf(*(volatile u16 *)(mm + 0x18));    // die Figurart (+0x14) sagt es nicht: es gibt viele, die einen sehen
         if (!s_share.Shared(t)) continue;
         u32 f = TRAINER_FLAG + t;
         if (flags[f >> 3] >> (f & 7) & 1) continue;
@@ -252,8 +265,8 @@ static void Post(const Out &o) {
     if (o.what == SEND_ASK) {                               // mit meinem Ort; '+' = dorthin geht der Teleport
         Game::LocalState st = Game::Snapshot();
         Spot s = Here();
-        char m[8];
-        snprintf(m, sizeof(m), "%s%c", MAGIC, s.ok && OnFoot(st) && !TownMap::IsWaterZone(s.zone) ? '+' : '-');
+        char m[20];
+        snprintf(m, sizeof(m), "%s%c%s", MAGIC, s.ok && OnFoot(st) && !TownMap::IsWaterZone(s.zone) ? '+' : '-', BUILD);
         UiSendAt(MMO_PKT_EVENT_REQ, o.to, COOP_BTYPE, m, s.zone, s.x, s.y, s.z, s.dir);
     }
     else if (o.what == SEND_YES) UiSendSimple(MMO_PKT_EVENT_RESP, o.to, 1, MAGIC);
@@ -504,7 +517,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 7 (besiegte Trainer teilen), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 7b (besiegte Trainer teilen, gleicher Bau noetig), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
@@ -529,6 +542,12 @@ bool Install() {
     return s_on;
 }
 
+static void OtherBuild(const char *name, const char *theirs) {      // mit Lock
+    char b[48];
+    snprintf(b, sizeof(b), "Du %s, Mitspieler %s", BUILD, theirs[0] ? theirs : "aelter");
+    Toast("Kein Koop: verschiedene Bau-Nummern!", name, b);
+    Log::Write("koop: verschiedene Bauten: %s", b);
+}
 bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
     if (p.type != MMO_PKT_EVENT_REQ && p.type != MMO_PKT_EVENT_RESP && p.type != MMO_PKT_EVENT_END) return false;
     if (memcmp(p.msg, MAGIC, MAGIC_LEN) != 0) return false;
@@ -540,6 +559,12 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
         UiSendSimple(MMO_PKT_EVENT_RESP, id, ACK_BTYPE, m);
     }
     Lock l(s_mutex);
+    if (p.type == MMO_PKT_EVENT_REQ && p.msg[MAGIC_LEN] && strncmp(p.msg + MAGIC_LEN + 1, BUILD, sizeof(p.msg) - MAGIC_LEN - 1) != 0) {
+        char b[8];
+        Proto::CopyText(b, sizeof(b), p.msg + MAGIC_LEN + 1);
+        OtherBuild(name, b);
+        return true;
+    }
     if (p.type == MMO_PKT_EVENT_REQ) {
         Spot h = { p.msg[MAGIC_LEN] == '+' && std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
                    std::fabs(p.x) < 60000.f && std::fabs(p.y) < 60000.f && std::fabs(p.z) < 60000.f && Proto::ZoneOf(p.map_id) < 536,
@@ -562,6 +587,10 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
                                f & ACK_CANJOIN ? 1 : 0, f & ACK_WARP ? 1 : 0, s_otherBuild);
                 }
                 s_ack = f; s_ackAt = now;
+                if (strcmp(s_otherBuild, BUILD) != 0) {      // sonst verstehen sich die beiden nur halb (EP gehen verloren)
+                    s_logic.Refuse();
+                    OtherBuild(name, s_otherBuild);
+                }
             }
         } else if (p.btype == BLOB_BTYPE) {
             u8 f[FRAG];
@@ -589,8 +618,8 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
 }
 
 static void GuestDone() { s_pick.Stop(); s_guestFight = false; }          // mit Lock
-void OnLeave(u8 id) { Lock l(s_mutex); s_logic.OnLeave(id); if (id == s_blobTo) { GuestDone(); s_out.Clear(); s_blobTo = 0; } }
-void OnSessionLost() { Lock l(s_mutex); s_shareTo = 0; s_shareOut.Clear(); s_logic.OnLost(); GuestDone(); s_out.Clear(); s_blobTo = 0; }
+void OnLeave(u8 id) { Lock l(s_mutex); if (id >= 1 && id <= MAX_MMO_PLAYERS) s_shareAt[id - 1] = 0; if (id == s_shareTo) { s_shareTo = 0; s_shareOut.Clear(); } s_logic.OnLeave(id); if (id == s_blobTo) { GuestDone(); s_out.Clear(); s_blobTo = 0; } }
+void OnSessionLost() { Lock l(s_mutex); s_shareTo = 0; s_shareOut.Clear(); memset(s_shareAt, 0, sizeof(s_shareAt)); s_logic.OnLost(); GuestDone(); s_out.Clear(); s_blobTo = 0; }
 void Tick(u64 now, bool canJoin) {
     s_canJoin = canJoin;
     {

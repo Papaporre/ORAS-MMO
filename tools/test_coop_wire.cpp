@@ -74,5 +74,7 @@ int main() {
       CHECK(!v.Press(Picker::OK, s) && v.State() == Forget::F_SURE); v.Press(Picker::BACK, s); CHECK(v.State() == Forget::F_CHOOSE && v.Sel() == 2);
       v.Press(Picker::OK, s); CHECK(v.Press(Picker::OK, s) && s == 2 && v.State() == Forget::F_OFF);
       v.Start(m); v.Press(Picker::BACK, s); v.Press(Picker::OK, s); CHECK(v.Press(Picker::OK, s) && s == 4); }
+    { Sender q; Receiver r; Beaten b; b.full = 1; for (int i = 0; i < TRAINER_BYTES; i++) b.bits[i] = (uint8_t)(i * 37); CHECK(q.Put(B_BEATEN, &b));
+      uint8_t f[FRAG]; int k = B_NONE, n = 0; while (q.Next(f)) { CHECK(f[0] == B_BEATEN); k = r.Feed(f); n++; } CHECK(k == B_BEATEN && n == 5 && !memcmp(r.Data(), &b, sizeof(b))); }
     puts("alles ok");
 }

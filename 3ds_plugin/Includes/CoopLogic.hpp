@@ -44,6 +44,7 @@ public:
         return true;
     }
     void Resume() { host = H_GO; }                              // im naechsten Bild noch einmal fragen, ob es losgeht
+    void Refuse() { if (host == H_WAIT) host = H_GO; }          // geht nicht gemeinsam: allein los
     bool GiveUp(Out &o) {                                       // B gehalten
         o = Out{ SEND_NONE, 0 };
         if (host != H_WAIT && host != H_COMING) return false;
