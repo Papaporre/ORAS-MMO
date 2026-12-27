@@ -259,7 +259,7 @@ static void OnShare(u8 id, const u8 f[FRAG]) {     // mit Lock
     if (s_storyDone && now - s_storyDoneAt > 45000 && !s_storyTries && b.badges == s_storyOut.before) {
         char name[16];
         if (MMO::g_players.GetName(id, name, sizeof(name)) && !strncmp(name, s_storyTo, sizeof(name))) {
-            s_storyOut.id++; s_storyTries = 40; s_storyNext = 0; s_storyDone = false; s_storyOpen = true;
+            s_storyOut.id++; s_storyOut.again = 1; s_storyTries = 40; s_storyNext = 0; s_storyDone = false; s_storyOpen = true;
             Log::Write("koop: J%u hat den Orden nicht mehr, noch einmal", (unsigned)id);
         }
     }
@@ -341,6 +341,7 @@ static void StoryGuest(u32 gs, u32 gm, bool free, u64 now) {
     u16 which[SM_OTHERS];
     if (CoopStory::Read(gm, s_shotNow)) v = JudgeWin(w, s_shotNow, others, which);
     else if (CoopStory::Ready()) return;                    // gerade nicht lesbar
+    if (v == V_OK && w.again) v = V_ASK;                    // vielleicht hat er mit Absicht neu geladen
     if (asked == SA_NONE) {
         Log::Write("koop: %s #%08lX: %s", w.probe ? "Arena-Probe" : "ARENASIEG des Hosts", (unsigned long)w.id, VerdictText(v));
         StoryLog(w);
@@ -1127,7 +1128,8 @@ bool Draw(const Screen &top, u64 now) {
                 if (shownId != s_storyIn.id) shownId = s_storyIn.id;        // erst ab dem zweiten Bild zaehlt eine Taste
                 else if (pressed & Key::Start) s_storyAsk = SA_YES;
                 else if (pressed & Key::L) s_storyAsk = SA_NO;
-                snprintf(a, sizeof(a), "Orden uebernehmen? Handlung ist an %d Stellen anders", s_storyOthers);
+                if (s_storyOthers) snprintf(a, sizeof(a), "Orden uebernehmen? Handlung ist an %d Stellen anders", s_storyOthers);
+                else snprintf(a, sizeof(a), "Orden noch einmal uebernehmen?");
                 snprintf(b, sizeof(b), "START: Ja     L: Nein, selbst kaempfen");
                 edge = Color(255, 122, 89);
                 lSince = 0;

@@ -37,7 +37,7 @@ struct StoryItem { uint16_t id, count; };
 struct StoryWin {                                           // Host -> Mitspieler
     uint32_t id;                                            // je Sieg eine neue Nummer
     uint8_t  probe, before, after, gym;                     // before/after: Orden; gym: Eintrag des Siegerteams, 0xFF = keiner
-    uint8_t  nFlags, nWorks, nItems, pad;
+    uint8_t  nFlags, nWorks, nItems, again;                 // again: hatte ihn schon und hat ohne Speichern neu geladen -> immer fragen
     uint16_t flags[SM_FLAGS];                               // Bit 15 = jetzt an
     StoryWork work[SM_WORKS];
     StoryItem item[SM_ITEMS];
