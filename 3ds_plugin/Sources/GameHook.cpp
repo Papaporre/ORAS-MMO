@@ -317,7 +317,11 @@ static u32 GsUpdateHook(u32 gs) {
     {
         Frame c;
         bool ok = ReadFrame(gs, c);
-        if (ok && c.free && !c.evVt) Coop::ApplyResult(gs);
+        if (ok && c.free && !c.evVt && Coop::GrowFrame(gs, osGetTime())) {
+            DespawnAll(c, true);
+            Coop::Evolve(gs);
+            ok = false;                                      // dieses Bild gehoert schon dem Ereignis
+        }
         if (Coop::GameFrame(ok && c.free && !c.evVt, ok && c.field ? c.zone : 0xFFFF, osGetTime())) {
             DespawnAll(c, true);
             Coop::Warp(gs);

@@ -90,6 +90,11 @@ static CoopFight::Gain s_gains[TEAM_MAX];
 static int      s_nGains = 0;
 static bool     s_healed = false;
 static u64      s_gainsAt = 0;
+static CoopFight::Extra s_extra;                   // Gast: noch zu lernende Attacken, moegliche Entwicklungen
+static int      s_learnAt = 0;
+static CoopFight::LearnView s_learnView;
+static Forget   s_forget;                          // Auswahlfenster "welche Attacke vergessen?"
+static int      s_forgot = -1;                     // Entscheidung, wartet auf den Spiel-Thread
 static u32      s_fightEv = 0;
 static u32      s_doneEv = 0;                      // dieser Kampf ist schon vorbereitet
 
@@ -206,7 +211,7 @@ static void Arrive(u64 now, u8 &tell) {
 // gilt das A, mit dem der Gast bestaetigt, im Spiel als neuer Druck und spricht die naechste Figur an.
 static void KeyLock() {
     bool open;
-    { Lock l(s_mutex); open = s_pick.State() != Picker::P_OFF; }
+    { Lock l(s_mutex); open = s_pick.State() != Picker::P_OFF || s_forget.State() != Forget::F_OFF; }
     bool want = open || (CoopKeys::Locked() && (Controller::GetKeysDown() != 0 || Touch::IsDown()));
     if (want != CoopKeys::Locked()) {
         CoopKeys::Set(want);
@@ -226,7 +231,7 @@ void FightFrame(u32 gs) {
     Log::Write("koop: eigenes Team geschickt (%u Pokemon, %s)", (unsigned)t.count, ok ? "ok" : "FEHLER");
 }
 
-void ApplyResult(u32 gs) {
+static void ApplyResult(u32 gs) {
     static Outcome r;
     {
         Lock l(s_mutex);
@@ -235,12 +240,58 @@ void ApplyResult(u32 gs) {
         r = s_result;
     }
     static CoopFight::Gain g[TEAM_MAX];
-    bool healed = false;
-    int n = CoopFight::Apply(gs, r, g, healed);
+    static CoopFight::Extra x;
+    int n = CoopFight::Apply(gs, r, g, x);
     if (n < 0) { Lock l(s_mutex); s_haveResult = true; return; }            // Team gerade nicht lesbar: naechstes Bild
     Lock l(s_mutex);
     memcpy(s_gains, g, sizeof(s_gains));
-    s_nGains = n; s_healed = healed; s_gainsAt = osGetTime();
+    s_nGains = n; s_healed = x.healed; s_gainsAt = osGetTime();
+    s_extra = x; s_learnAt = 0; s_forgot = -1; s_forget.Stop();
+}
+
+// Nach den EP: eine Attacke nach der anderen, dann die Entwicklungen. true = jetzt entwickeln (vorher Modelle entfernen)
+bool GrowFrame(u32 gs, u64 now) {
+    if (!s_extra.misses && !s_extra.grown) ApplyResult(gs);  // sonst erst den letzten Kampf zu Ende bringen
+    CoopFight::Missed m;
+    int slot;
+    {
+        Lock l(s_mutex);
+        if (s_forget.State() != Forget::F_OFF || (!s_extra.misses && !s_extra.grown) || now - s_gainsAt < 3500) return false;
+        slot = s_forgot;
+        s_forgot = -1;
+        if (s_learnAt < s_extra.misses) m = s_extra.miss[s_learnAt];
+        else m.move = 0;
+    }
+    if (m.move) {
+        if (slot >= 0) {                                    // entschieden; 4 = nicht lernen
+            CoopFight::Learn(gs, m, slot);
+            Lock l(s_mutex);
+            s_learnAt++;
+            return false;
+        }
+        CoopFight::LearnView v;
+        bool ask = CoopFight::AskForget(gs, m, v);
+        Lock l(s_mutex);
+        if (ask) { s_learnView = v; s_forget.Start(v.move); s_nGains = 0; Log::Write("koop: %u will Attacke %u lernen", (unsigned)v.species, (unsigned)m.move); }
+        else s_learnAt++;
+        return false;
+    }
+    if (CoopFight::CanEvolve(gs, s_extra.grownKey, s_extra.grown)) return true;
+    Lock l(s_mutex);
+    s_extra.misses = s_extra.grown = 0;
+    return false;
+}
+void Evolve(u32 gs) {
+    u32 keys[TEAM_MAX];
+    int n;
+    {
+        Lock l(s_mutex);
+        n = s_extra.grown;
+        memcpy(keys, s_extra.grownKey, sizeof(keys));
+        s_extra.misses = s_extra.grown = 0;                 // nur einmal: bricht der Spieler ab, fragt das Spiel beim naechsten Level
+        s_nGains = 0;
+    }
+    CoopFight::Evolve(gs, keys, n);
 }
 
 bool GameFrame(bool free, u16 zone, u64 now) {
@@ -364,7 +415,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 5 (EP und KP), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 6 (Attacken, Entwicklung, Items), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
@@ -532,6 +583,36 @@ static void DrawPick(const Screen &s, const Picker &p, int left) {
     Label(s, aim ? "Welches Ziel?   A: los   B: zurueck" : p.CanSwap() ? "Dein Zug!   A: Attacke   X: wechseln" : "Dein Zug!   Steuerkreuz + A", 12, 214, line);
 }
 
+static const char *MoveName(u16 id, char *buf, size_t cap) {
+    const char *n = GameText::Move(id);
+    if (n) snprintf(buf, cap, "%s", n); else snprintf(buf, cap, "Attacke %u", (unsigned)id);
+    return buf;
+}
+
+// Alle vier Plaetze voll: welche Attacke vergessen?
+static void DrawForget(const Screen &s, const Forget &f, const CoopFight::LearnView &v, u16 wants) {
+    const Color bg(8, 32, 52), line(244, 213, 141), sel(255, 122, 89), box(20, 52, 78);
+    char t[96], a[40], b[40];
+    bool sure = f.State() == Forget::F_SURE;
+    s.DrawRect(4, 60, 392, 176, bg, true);
+    s.DrawRect(4, 60, 392, 176, line, false);
+    snprintf(t, sizeof(t), "%s (Lv.%u) will %s lernen!", MonName(v.species), (unsigned)v.level, MoveName(wants, a, sizeof(a)));
+    Label(s, t, 12, 65, Color::White);
+    if (!sure) snprintf(t, sizeof(t), "%s", f.HmHint() ? "Eine VM kann es nicht vergessen." : "Welche Attacke soll es vergessen?");
+    else if (f.Sel() == MOVES) snprintf(t, sizeof(t), "%s wirklich nicht lernen?", a);
+    else snprintf(t, sizeof(t), "%s wirklich vergessen?", MoveName(v.move[f.Sel()], b, sizeof(b)));
+    Label(s, t, 12, 84, sure || f.HmHint() ? sel : line);
+    for (int i = 0; i < MOVES; i++) {
+        int x = 10 + (i & 1) * 192, y = 106 + (i >> 1) * 34;
+        s.DrawRect((u32)x, (u32)y, 188, 30, f.Sel() == i ? sel : box, true);
+        Label(s, MoveName(v.move[i], b, sizeof(b)), x + 8, y + 7, Color::White);
+    }
+    s.DrawRect(10, 176, 380, 30, f.Sel() == MOVES ? sel : box, true);
+    snprintf(t, sizeof(t), "%s nicht lernen", a);
+    Label(s, t, 18, 183, Color::White);
+    Label(s, sure ? "A: ja   B: nein" : "Steuerkreuz + A", 12, 214, line);
+}
+
 // Nach dem Kampf, 8 Sekunden: was das eigene Team bekommen hat
 static void DrawGains(const Screen &s, const CoopFight::Gain *g, int n, bool healed) {
     char t[80];
@@ -547,7 +628,7 @@ static void DrawGains(const Screen &s, const CoopFight::Gain *g, int n, bool hea
         u16 w = g[i].learned ? g[i].learned : g[i].missed;
         const char *name = w ? GameText::Move(w) : nullptr;
         if (g[i].learned) snprintf(t, sizeof(t), "Neue Attacke: %s", name ? name : "?");
-        else if (g[i].missed) snprintf(t, sizeof(t), "Kein Platz fuer: %s", name ? name : "?");
+        else if (g[i].missed) snprintf(t, sizeof(t), "Will lernen: %s", name ? name : "?");
         else t[0] = 0;
         if (t[0]) Label(s, t, 52, y + 17, Color(200, 214, 226));
         else Bar(s, 52, y + 22, 160, g[i].hp);
@@ -565,6 +646,8 @@ bool Draw(const Screen &top, u64 now) {
     static Picker view;                                     // gross: nicht auf den Stapel
     bool pick;
     int left = 0;
+    static const struct { u32 key; Picker::Pad pad; } kPad[] = { { Key::DPadUp, Picker::UP }, { Key::DPadDown, Picker::DOWN },
+        { Key::DPadLeft, Picker::LEFT }, { Key::DPadRight, Picker::RIGHT }, { Key::A, Picker::OK }, { Key::B, Picker::BACK }, { Key::X, Picker::OTHER } };
     {
         Choice c;
         bool done = false;
@@ -572,8 +655,6 @@ bool Draw(const Screen &top, u64 now) {
         pick = s_pick.State() != Picker::P_OFF;
         static bool was = false;
         if (pick && was) {                                  // erst ab dem zweiten Bild: kein gehaltener Knopf zaehlt
-            static const struct { u32 key; Picker::Pad pad; } kPad[] = { { Key::DPadUp, Picker::UP }, { Key::DPadDown, Picker::DOWN },
-                { Key::DPadLeft, Picker::LEFT }, { Key::DPadRight, Picker::RIGHT }, { Key::A, Picker::OK }, { Key::B, Picker::BACK }, { Key::X, Picker::OTHER } };
             for (const auto &k : kPad) if ((pressed & k.key) && s_pick.Press(k.pad, c)) { done = true; break; }
         }
         was = pick;
@@ -585,6 +666,23 @@ bool Draw(const Screen &top, u64 now) {
         if (pick) { view = s_pick; left = s_pickUntil > now ? (int)((s_pickUntil - now) / 1000) : 0; }
     }
     if (pick) { DrawPick(top, view, left); return true; }
+    {
+        static Forget f;
+        static CoopFight::LearnView v;
+        u16 wants = 0;
+        bool open;
+        {
+            Lock l(s_mutex);
+            static bool was = false;
+            open = s_forget.State() != Forget::F_OFF && s_learnAt < s_extra.misses;
+            int slot = -1;
+            if (open && was) for (const auto &k : kPad) if ((pressed & k.key) && s_forget.Press(k.pad, slot)) { s_forgot = slot; break; }
+            was = open;
+            open = open && s_forget.State() != Forget::F_OFF;
+            if (open) { f = s_forget; v = s_learnView; wants = s_extra.miss[s_learnAt].move; }
+        }
+        if (open) { DrawForget(top, f, v, wants); return true; }
+    }
     {
         static CoopFight::Gain g[TEAM_MAX];
         int n = 0;

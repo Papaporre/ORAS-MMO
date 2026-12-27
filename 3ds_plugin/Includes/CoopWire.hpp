@@ -43,6 +43,7 @@ struct ResultMon {                              // was der Kampf mit einem Pokem
     uint8_t  ev[6];                             // gewonnene Fleisspunkte: KP, Ang, Vert, SpA, SpV, Init
     uint16_t hp, hpMax;
     uint8_t  sick;
+    uint8_t  itemGone;                          // Beere o. ae. im Kampf verbraucht
     uint16_t move[MOVES];
     uint8_t  pp[MOVES];
 };
@@ -203,6 +204,45 @@ private:
     Ask ask = {};
     Step step = P_OFF;
     int move = 0, target = POS_FOE1, swap = 0;
+};
+
+// Neue Attacke, aber alle vier Plaetze voll: welche vergessen? Platz 4 = die neue nicht lernen
+class Forget {
+public:
+    enum Step : uint8_t { F_OFF, F_CHOOSE, F_SURE };
+    static bool IsHm(uint16_t m) {              // Zerschneider, Fliegen, Surfer, Staerke, Kaskade, Zertruemmerer, Taucher
+        static const uint16_t k[] = { 15, 19, 57, 70, 127, 249, 291 };
+        for (uint16_t h : k) if (m == h) return true;
+        return false;
+    }
+    void Start(const uint16_t m[MOVES]) { for (int i = 0; i < MOVES; i++) move[i] = m[i]; sel = 0; step = F_CHOOSE; hm = false; }
+    void Stop() { step = F_OFF; }
+    Step State() const { return step; }
+    int  Sel() const { return sel; }
+    bool HmHint() const { return hm; }
+    // true = entschieden, Platz (0-4) in out
+    bool Press(Picker::Pad k, int &out) {
+        if (step == F_SURE) {
+            if (k == Picker::BACK) step = F_CHOOSE;
+            if (k != Picker::OK) return false;
+            out = sel;
+            step = F_OFF;
+            return true;
+        }
+        if (step != F_CHOOSE) return false;
+        hm = false;
+        if (k == Picker::OK) { if (sel < MOVES && IsHm(move[sel])) hm = true; else step = F_SURE; }
+        else if (k == Picker::BACK) sel = MOVES;
+        else if ((k == Picker::LEFT || k == Picker::RIGHT) && sel < MOVES) sel ^= 1;
+        else if (k == Picker::DOWN && sel < MOVES) sel = sel < 2 ? sel + 2 : MOVES;
+        else if (k == Picker::UP && sel >= 2) sel -= 2;
+        return false;
+    }
+private:
+    uint16_t move[MOVES] = {};
+    int  sel = 0;
+    Step step = F_OFF;
+    bool hm = false;
 };
 
 } // namespace Coop

@@ -66,5 +66,13 @@ int main() {
     a.swap[1] = AskSwap{ { 6, 20, 50 }, 2 }; a.flags = ASK_MUST_SWAP; p.Start(a);
     CHECK(p.State() == Picker::P_SWAP); CHECK(!p.Press(Picker::BACK, o) && p.State() == Picker::P_SWAP);
     p.Press(Picker::DOWN, o); CHECK(p.Swap() == 1); CHECK(p.Press(Picker::OK, o) && o.move == SWAP + 2);
+    // Attacke vergessen
+    { Forget v; int s = -1; const uint16_t m[4] = { 33, 57, 45, 98 }; v.Start(m);
+      v.Press(Picker::RIGHT, s); CHECK(v.Sel() == 1); v.Press(Picker::OK, s); CHECK(v.State() == Forget::F_CHOOSE && v.HmHint());   // Surfer
+      v.Press(Picker::DOWN, s); CHECK(v.Sel() == 3 && !v.HmHint()); v.Press(Picker::DOWN, s); CHECK(v.Sel() == 4);
+      v.Press(Picker::DOWN, s); CHECK(v.Sel() == 4); v.Press(Picker::LEFT, s); CHECK(v.Sel() == 4); v.Press(Picker::UP, s); CHECK(v.Sel() == 2);
+      CHECK(!v.Press(Picker::OK, s) && v.State() == Forget::F_SURE); v.Press(Picker::BACK, s); CHECK(v.State() == Forget::F_CHOOSE && v.Sel() == 2);
+      v.Press(Picker::OK, s); CHECK(v.Press(Picker::OK, s) && s == 2 && v.State() == Forget::F_OFF);
+      v.Start(m); v.Press(Picker::BACK, s); v.Press(Picker::OK, s); CHECK(v.Press(Picker::OK, s) && s == 4); }
     puts("alles ok");
 }

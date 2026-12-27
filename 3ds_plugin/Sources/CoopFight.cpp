@@ -27,10 +27,13 @@ typedef u32 (*F4)(u32, u32, u32, u32);
 typedef u32 (*F6)(u32, u32, u32, u32, u32, u32);
 static u32 fHeap, fNew, fDelete, fPartyNew, fPartyFree, fPartyAdd, fPartyClear, fPartyCopy,
            fTrNew, fTrClass, fTrLoad, fPkSave, fPkLoad, fPkEgg, fPkHp, fWaza,
-           fLevel, fExp, fSetExp, fLevelUp, fLearn, fSetHp, fSetSick, fSetPp, fEv, fSetEv, fMaxHp, fSpecies, fMove;
+           fLevel, fExp, fSetExp, fLevelUp, fLearn, fSetHp, fSetSick, fSetPp, fEv, fSetEv, fMaxHp, fSpecies, fMove,
+           fGetItem, fSetItem, fItemInfo, fSetMove, fEvBase, fPush, fFadeOut, fFadeIn, fMusic, fMusicBack, fPlace, fEvolves;
+static bool s_evoOk = false;
 static bool s_ok = false;
 static u32  s_key[TEAM_MAX];                                 // Pokemon des Mitspielers im laufenden Kampf
 
+static bool MakeEventTables();
 bool Resolve() {
     struct Row { u32 *fn; u32 at; const char *name; u32 sig[5]; };
     static const Row k[] = {
@@ -63,14 +66,28 @@ bool Resolve() {
         { &fMaxHp,      0x00153254, "MaxHp",       { 0xE92D4070, 0xE1A04000, 0xE5900004, 0xE3500000, 0x0A00000B } },
         { &fSpecies,    0x001532E0, "Species",     { 0xE92D4070, 0xE1A05000, 0xEB0056F4, 0xE3A01000, 0xE1A00005 } },
         { &fMove,       0x00153314, "Move",        { 0xE92D4070, 0xE3510004, 0xE1A04001, 0xE1A05000, 0x3A000005 } },
+        { &fGetItem,    0x004D2E90, "GetItem",     { 0xE92D4010, 0xE590000C, 0xEBFFFD6B, 0xE6FF0070, 0xE8BD8010 } },
+        { &fSetItem,    0x003B54C8, "SetItem",     { 0xE590000C, 0xEAFFF947, 0xE590000C, 0, 0 } },
+        { &fItemInfo,   0x00453130, "ItemInfo",    { 0xE3510000, 0x03A00000, 0x012FFF1E, 0xE92D4070, 0xE24DD028 } },
+        { &fSetMove,    0x003B54D8, "SetMove",     { 0xE92D41F0, 0xE3510004, 0xE1A04000, 0xE1A05001, 0xE1A07002 } },
+        { &fEvBase,     0x00109434, "EvBase",      { 0xE59F301C, 0xE3A02000, 0xE5802004, 0xE5803000, 0xE5802008 } },
+        { &fPush,       0x00108CB0, "EvPush",      { 0xE5902000, 0xE5812004, 0xE5801000, 0xE12FFF1E, 0xE92D4038 } },
+        { &fFadeOut,    0x0052AFF4, "FadeOut",     { 0xE92D4070, 0xE1A05000, 0, 0xE1A01000, 0xE3A0002C } },
+        { &fFadeIn,     0x0052AF0C, "FadeIn",      { 0xE92D4070, 0xE1A05000, 0, 0xE1A01000, 0xE3A00028 } },
+        { &fMusic,      0x0044D35C, "Music",       { 0xE1A00001, 0xE1A01002, 0xE92D4010, 0xEB0005AE, 0xE8BD4010 } },
+        { &fMusicBack,  0x0044E154, "MusicBack",   { 0xE1A00001, 0xE1A00000, 0xE92D4070, 0xE1A04000, 0xE59F50B8 } },
+        { &fPlace,      0x0046D900, "Place",       { 0xE92D4070, 0xE1A04000, 0xE591501C, 0xE3A00000, 0xE5C40000 } },
+        { &fEvolves,    0x004D32EC, "Evolves",     { 0xE92D41F0, 0xE1A05000, 0xE1A07001, 0xE1A08002, 0xED2D8B02 } },
     };
     s_ok = true;
     for (const Row &r : k) {
         int n = 5;
-        while (!r.sig[n - 1]) n--;                           // 0 = haengt vom Ort ab, nicht vergleichen
+        while (!r.sig[n - 1]) n--;                           // 0 = haengt vom Ort ab, wird nicht verglichen
         *r.fn = GameAddr::Match(r.at, r.sig, n) ? r.at : GameAddr::Find(r.at, r.sig, n);
         if (!*r.fn) { s_ok = false; Log::Write("koop: %s passt nicht (0x%08lX)", r.name, (unsigned long)r.at); }
     }
+    s_evoOk = s_ok && MakeEventTables();
+    Log::Write("koop: Entwicklung nach dem Kampf %s", s_evoOk ? "bereit" : "aus");
     Log::Write("koop: Doppelkampf %s", s_ok ? "bereit" : "AUS, Spielversion passt nicht");
     return s_ok;
 }
@@ -106,7 +123,7 @@ static u8 Percent(u32 hp, u32 max) { return !hp || !max ? 0 : hp >= max ? 100 : 
 static u32 MoveAt(u32 acc, int i) { return ((F2)fMove)(acc, (u32)i) & 0xFFFF; }
 
 // EP gutschreiben. Level fuer Level, damit keine Attacke uebersprungen wird; am Ende gilt die genaue Summe.
-static void AddExp(u32 mon, u32 acc, Gain &g) {
+static void AddExp(u32 mon, u32 acc, Gain &g, u32 key, Extra &x) {
     u32 before = ((F1)fExp)(acc), total = before + g.exp;
     ((F2)fSetExp)(mon, total);                               // rechnet Level und Werte neu, hoechstens Level 100
     int to = (int)(((F1)fLevel)(mon) & 0xFF);
@@ -119,26 +136,32 @@ static void AddExp(u32 mon, u32 acc, Gain &g) {
             u16 waza[2] = {};
             u32 what = ((F3)fLearn)(mon, (u32)&seq, (u32)waza);   // 0 gelernt, 1 kein Platz, 2 kann es schon, 3 fertig
             if (what == 0) g.learned = waza[0];
-            else if (what == 1) g.missed = waza[0];
+            else if (what == 1) { g.missed = waza[0]; if (x.misses < 8) x.miss[x.misses++] = Missed{ key, waza[0] }; }
             else if (what != 2) break;
         }
     }
     ((F2)fSetExp)(mon, total);
 }
 
-int Apply(u32 gs, const Outcome &r, Gain *out, bool &healed) {
-    healed = false;
+// Pokemon an seiner Verschluesselungszahl wiederfinden (die ersten vier Bytes sind nie verschluesselt). 0 = nicht im Team
+static u32 ByKey(u32 own, u32 key) {
+    for (int i = 0; i < Count(own); i++) {
+        u32 a = R32(Mon(own, i) + 0xC), raw = R32(a + 8);
+        if (Ok(raw) && R32(raw) == key && (((F1)fSpecies)(a) & 0xFFFF)) return Mon(own, i);
+    }
+    return 0;
+}
+
+int Apply(u32 gs, const Outcome &r, Gain *out, Extra &x) {
+    memset(&x, 0, sizeof(x));
     u32 own = s_ok ? OwnParty(gs) : 0;
     if (!own) return -1;
     int n = 0;
     for (int k = 0; k < r.count && k < TEAM_MAX; k++) {
         const ResultMon &m = r.mon[k];
-        u32 mon = 0, acc = 0;
-        for (int i = 0; i < Count(own) && !mon; i++) {
-            u32 a = R32(Mon(own, i) + 0xC), raw = R32(a + 8); // die ersten vier Bytes sind nie verschluesselt
-            if (Ok(raw) && R32(raw) == m.key && (((F1)fSpecies)(a) & 0xFFFF)) { mon = Mon(own, i); acc = a; }
-        }
+        u32 mon = ByKey(own, m.key);
         if (!mon) { Log::Write("koop: Pokemon %08lX nicht mehr im Team", (unsigned long)m.key); continue; }
+        u32 acc = R32(mon + 0xC);
         Gain &g = out[n++];
         memset(&g, 0, sizeof(g));
         g.species = (u16)((F1)fSpecies)(acc);
@@ -148,8 +171,10 @@ int Apply(u32 gs, const Outcome &r, Gain *out, bool &healed) {
             if (m.move[i] && MoveAt(acc, j) == m.move[i]) ((F3)fSetPp)(mon, (u32)j, m.pp[i]);
         for (int i = 0; i < 6; i++) if (m.ev[i])              // Grenzen (252 / 510) prueft das Spiel
             ((F3)fSetEv)(mon, (u32)i, (((F2)fEv)(mon, (u32)i) & 0xFF) + m.ev[i]);
-        if (m.exp && g.from < 100) AddExp(mon, acc, g);
+        if (m.exp && g.from < 100) AddExp(mon, acc, g, m.key, x);
         g.to = (u8)((F1)fLevel)(mon);
+        if (g.to > g.from) x.grownKey[x.grown++] = m.key;
+        if (m.itemGone && ((F1)fGetItem)(mon)) { Log::Write("koop: Item %u ist verbraucht", (unsigned)((F1)fGetItem)(mon)); ((F2)fSetItem)(mon, 0); }
         u32 max = ((F1)fMaxHp)(acc) & 0xFFFF, hp = m.hp;
         if (hp && max > m.hpMax) hp += max - m.hpMax;         // Zuwachs beim Aufleveln
         if (hp > max) hp = max;
@@ -169,9 +194,106 @@ int Apply(u32 gs, const Outcome &r, Gain *out, bool &healed) {
             ((F2)fSetSick)(acc, 0);
             for (int j = 0; j < MOVES; j++) if (MoveAt(acc, j)) ((F3)fSetPp)(mon, (u32)j, 0xFF);
         }
-        healed = true;
+        x.healed = true;
     }
     return n;
+}
+
+// ---- Neue Attacke bei vier belegten Plaetzen
+bool AskForget(u32 gs, const Missed &m, LearnView &v) {
+    u32 own = s_ok ? OwnParty(gs) : 0, mon = own ? ByKey(own, m.key) : 0;
+    if (!mon) return false;
+    u32 acc = R32(mon + 0xC);
+    memset(&v, 0, sizeof(v));
+    int empty = -1;
+    for (int i = 0; i < MOVES; i++) {
+        v.move[i] = (u16)MoveAt(acc, i);
+        if (v.move[i] == m.move) return false;               // kann es inzwischen
+        if (!v.move[i] && empty < 0) empty = i;
+    }
+    if (empty >= 0) { Learn(gs, m, empty); return false; }
+    v.species = (u16)((F1)fSpecies)(acc);
+    v.level = (u8)((F1)fLevel)(mon);
+    return true;
+}
+void Learn(u32 gs, const Missed &m, int slot) {
+    u32 own = s_ok ? OwnParty(gs) : 0, mon = own ? ByKey(own, m.key) : 0;
+    if (!mon || slot < 0 || slot >= MOVES) return;
+    Log::Write("koop: Attacke %u statt %u gelernt", (unsigned)m.move, (unsigned)MoveAt(R32(mon + 0xC), slot));
+    ((F3)fSetMove)(mon, (u32)slot, m.move);                  // setzt auch die AP der neuen Attacke
+}
+
+// =============================================================================================
+// Entwicklung. Das Spiel macht sie im Ereignis nach einem Kampf (Zustand 4: der Reihe nach pruefen und die Szene zeigen).
+// Genau das legen wir an, mit eigener Startfunktion, und fassen es in "Karte ausblenden / einblenden", so wie es die
+// Tausch-Szene von der Karte aus macht.
+// =============================================================================================
+typedef u32 (*F5)(u32, u32, u32, u32, u32);
+static const u32 VT_AFTER = 0x005DF09C;                      // Ereignis nach dem Kampf: 1 loeschen, 2 darf, 3 Beginn, 4 Ablauf, 5 Ende
+static const u32 BGM_EVOLVE = 0x1002C;
+static u32 s_vtAfter[10], s_vtFrame[10];
+static u32 s_evoKeys[TEAM_MAX];
+static int s_nEvo = 0;
+
+static bool EvolvesNow(u32 gs, u32 own, u32 mon) {
+    u32 place[16] = {}, route = 0;
+    u16 to[2] = {};
+    ((F3)fPlace)((u32)place, gs, 0);
+    return (((F5)fEvolves)(mon, (u32)place, own, (u32)to, (u32)&route) & 0xFF) != 0;
+}
+bool CanEvolve(u32 gs, const u32 *keys, int n) {
+    u32 own = s_evoOk ? OwnParty(gs) : 0;
+    for (int i = 0; own && i < n; i++) { u32 mon = ByKey(own, keys[i]); if (mon && EvolvesNow(gs, own, mon)) return true; }
+    return false;
+}
+
+static u32 NewEvent(u32 size, const u32 *vt) {
+    u32 heap = ((F1)fHeap)(8), ev = ((F2)fNew)(size, heap);
+    if (!ev) return 0;
+    memset((void *)ev, 0, size);
+    ((F2)fEvBase)(ev, heap);
+    W32(ev, (u32)vt);
+    return ev;
+}
+static u32 AfterBegin(u32 ev, u32) { W32(ev + 0x48, 4); return 0; }
+static u32 FrameBegin(u32, u32) { return 0; }
+static u32 FrameMain(u32 ev, u32 gs) {
+    u32 step = R32(ev + 0x18), events = R32(gs + 0x18);
+    W32(ev + 0x18, step + 1);
+    u32 gm = R32(gs + 0x1C);
+    if (step == 0) {
+        ((F3)fMusic)(R32(gm + 0x24), BGM_EVOLVE, 10);        // merkt sich die Musik der Karte
+        ((F1)fFadeOut)(events);
+    } else if (step == 1) {
+        u32 own = OwnParty(gs), after = own ? NewEvent(0x80, s_vtAfter + 2) : 0;
+        if (after) {
+            for (int i = 0; i < s_nEvo; i++) for (int k = 0; k < Count(own); k++)
+                if (Mon(own, k) == ByKey(own, s_evoKeys[i])) W8(after + 0x3C + k, 1);      // "ist aufgelevelt"
+            ((F2)fPush)(events, after);
+        }
+        Log::Write("koop: Entwicklung %s", after ? "laeuft" : "abgebrochen");
+    } else if (step == 2) {
+        ((F1)fFadeIn)(events);
+        ((F2)fMusicBack)(R32(gm + 0x24), 0xFFFFFFFF);
+    } else return 1;                                         // fertig
+    return 0;
+}
+static bool MakeEventTables() {
+    static const u32 kMain[4] = { 0xE92D4FF0, 0xE1A04000, 0xE24DD04C, 0xE1A0A001 };
+    if (!Ok(VT_AFTER - 8, 40) || !GameAddr::Match(R32(VT_AFTER + 0x10), kMain, 4)) return false;
+    for (int i = 0; i < 10; i++) s_vtAfter[i] = s_vtFrame[i] = R32(VT_AFTER - 8 + i * 4);
+    s_vtAfter[2 + 3] = (u32)AfterBegin;
+    s_vtFrame[2 + 3] = (u32)FrameBegin;
+    s_vtFrame[2 + 4] = (u32)FrameMain;
+    return true;
+}
+void Evolve(u32 gs, const u32 *keys, int n) {
+    u32 ev = s_evoOk ? NewEvent(0x20, s_vtFrame + 2) : 0;
+    if (!ev) return;
+    s_nEvo = n < TEAM_MAX ? n : TEAM_MAX;
+    for (int i = 0; i < s_nEvo; i++) s_evoKeys[i] = keys[i];
+    ((F2)fPush)(R32(gs + 0x18), ev);
+    Log::Write("koop: Entwicklung beginnt");
 }
 
 // Namen in einen Textpuffer des Spiels schreiben (+4 Zeichen, +8 Platz, +0xA Laenge)
@@ -272,7 +394,7 @@ static const u32 LIT_A = 0x0019C1D4, OFF_A = 0x2F6C, LIT_B = 0x0019C0BC, OFF_B =
 static const u32 OFF_AI = 0xD0C8, OFF_AI_SLOT = 0xDBCAC, OFF_AUTO_TARGET = 0x77C84;
 static const u32 OFF_NEXT = 0xE31C, OFF_NEXT_SLOT1 = 0xDBCE4, OFF_NEXT_SLOT2 = 0xDBD00;   // naechstes Pokemon: nach K.o. / nach Attacken wie Kehrtwende
 static const u32 OFF_BENCH = 0x79034, OFF_HELD = 0x79458, OFF_ITEM = 0x796BC;             // wer kann rein, wird es festgehalten, getragenes Item
-static const u32 OFF_EXP = 0x324D0, OFF_FINISH = 0x15378, OFF_SICK = 0x735FC;    // EP ausrechnen, Teams zurueckschreiben, Status
+static const u32 OFF_EXP = 0x324D0, OFF_FINISH = 0x15378, OFF_SICK = 0x735FC, OFF_GLOBALS = 0x15A00;    // EP ausrechnen, Teams zurueckschreiben, Status
 static const u32 ITEM_SHED_SHELL = 0x127, NOT_HELD = 5;
 static const u32 THINK_MS = 45000;
 
@@ -402,6 +524,9 @@ static u32 FinishHook(u32 mm) {
             for (int k = 0; k < 6; k++) o.ev[k] = (u8)(g.ev[order[k]] > 252 ? 252 : g.ev[order[k]]);
             o.hp = R16(p + 0x10); o.hpMax = R16(p + 0xE);
             o.sick = o.hp ? (u8)((F1)(s_base + OFF_SICK))(p) : 0;
+            // Wie das Spiel bei einem selbst: Verbrauchbares, das weg ist, bleibt weg; alles andere kommt zurueck
+            u32 had = ((F1)fGetItem)(R32(p)) & 0xFFFF, info = R32(R32(s_base + OFF_GLOBALS) + 0x5C);
+            o.itemGone = had && R16(p + 0x12) != had && ((F3)fItemInfo)(info, had, 0x11) != 0;
             for (int k = 0; k < MOVES; k++) { o.move[k] = R16(p + 0x116 + k * 14); o.pp[k] = R8(p + 0x118 + k * 14); }
         }
         bool ok = SendBlob(B_RESULT, &r);

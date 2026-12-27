@@ -13,7 +13,7 @@ namespace GameAddr {
 inline bool Match(u32 addr, const u32 *sig, int n) {
     if ((addr & 3) || !CTRPluginFramework::Process::CheckAddress(addr & ~0xFFFu, MEMPERM_READ) ||
         !CTRPluginFramework::Process::CheckAddress((addr + n * 4 - 1) & ~0xFFFu, MEMPERM_READ)) return false;
-    for (int i = 0; i < n; i++) if (*(volatile u32 *)(addr + i * 4) != sig[i]) return false;
+    for (int i = 0; i < n; i++) if (sig[i] && *(volatile u32 *)(addr + i * 4) != sig[i]) return false;   // 0 = haengt vom Ort ab
     return true;
 }
 
