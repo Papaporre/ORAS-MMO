@@ -317,6 +317,7 @@ static u32 GsUpdateHook(u32 gs) {
     {
         Frame c;
         bool ok = ReadFrame(gs, c);
+        if (ok && c.field) Coop::ShareFrame(c.gm, c.mmm, c.free && !c.evVt, osGetTime());
         if (ok && c.free && !c.evVt && Coop::GrowFrame(gs, osGetTime())) {
             DespawnAll(c, true);
             Coop::Evolve(gs);

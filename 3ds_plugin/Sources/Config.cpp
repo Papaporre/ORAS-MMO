@@ -30,6 +30,7 @@ bool hideMe       = false;
 
 static Mutex       s_mutex;
 static std::string s_manualIp;
+static bool s_koopHost = false;
 static int s_manualPort = 0;            // 0 = MMO_DEFAULT_PORT
 static std::string s_room = MMO_DEFAULT_ROOM;
 static std::string s_name = "Jugador";
@@ -90,12 +91,15 @@ static bool ParseServer(const std::string &s, std::string &ip, int &port) {
     return true;
 }
 
+bool KoopHost() { return s_koopHost; }
+
 void Load() {
     std::string v;
     Lock l(s_mutex);
     { std::string ip; int port = 0; if (ReadSmall("mmo_server.txt", v) && ParseServer(v, ip, port)) { s_manualIp = ip; s_manualPort = port; } }
     if (ReadSmall("mmo_room.txt", v)) { std::string r = CleanRoom(v); if (!r.empty()) s_room = r; }
     if (ReadSmall("mmo_name.txt", v)) s_name = v.substr(0, 13);
+    s_koopHost = ReadSmall("mmo_koop.txt", v) && v == "host";
 
     if (ReadSmall("mmo_settings.txt", v)) {
         // formato: clave=valor;clave=valor

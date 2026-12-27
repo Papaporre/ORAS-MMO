@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "CoopShare.hpp"
+
 namespace Coop {
 
 static const int TEAM_MAX = 3;                  // je Spieler kaempfen die ersten drei
@@ -16,7 +18,7 @@ static const int POKE_SIZE = 0xE8 + 0x1C;       // gespeicherte Daten + errechne
 static const int MOVES = 4;
 enum Pos : uint8_t { POS_HOST = 0, POS_FOE1 = 1, POS_GUEST = 2, POS_FOE2 = 3 };   // Plaetze im Doppelkampf
 
-enum Blob : uint8_t { B_NONE = 0, B_TEAM, B_ASK, B_CHOICE, B_OVER, B_RESULT, B_COUNT };
+enum Blob : uint8_t { B_NONE = 0, B_TEAM, B_ASK, B_CHOICE, B_OVER, B_RESULT, B_BEATEN, B_COUNT };
 
 #pragma pack(push, 1)
 struct Team {                                   // Gast -> Host, nach dem Ja
@@ -61,6 +63,7 @@ inline int BlobSize(uint8_t kind) {
         case B_CHOICE: return (int)sizeof(Choice);
         case B_OVER:   return (int)sizeof(Over);
         case B_RESULT: return (int)sizeof(Outcome);
+        case B_BEATEN: return (int)sizeof(Beaten);
         default:       return 0;
     }
 }

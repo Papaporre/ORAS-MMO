@@ -24,6 +24,7 @@ namespace Cfg {
     void        SetManualIp(const std::string &ip);   // "IP" o "IP:puerto"; "" = volver a la automática
     std::string Room();
     void        SetRoom(const std::string &room);
+    bool KoopHost();             // mmo_koop.txt: der Launcher schreibt "host" beim Spieler, dem der Raum gehoert
     std::string Name();
     void        SetName(const std::string &name);
 

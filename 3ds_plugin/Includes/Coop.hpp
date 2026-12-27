@@ -21,6 +21,7 @@ void Warp(u32 gs);
 // Spiel-Thread, nur wenn der Spieler frei herumlaeuft. true = gleich beginnt eine Entwicklung: erst eigene Modelle weg, dann Evolve
 bool GrowFrame(u32 gs, u64 now);
 void Evolve(u32 gs);
+void ShareFrame(u32 gm, u32 mmm, bool free, u64 now);     // Spiel-Thread, auf der Karte: besiegte Trainer abgleichen
 void FightFrame(u32 gs);                                  // Spiel-Thread, jedes Bild (auch im Kampf)
 bool Draw(const CTRPluginFramework::Screen &top, u64 now); // oberer Bildschirm; liest auch die Tasten
 

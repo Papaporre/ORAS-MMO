@@ -5,6 +5,7 @@
 #include "CoopKeys.hpp"
 #include "GameText.hpp"
 #include "App.hpp"
+#include "Config.hpp"
 #include "GameHook.hpp"
 #include "GameAddr.hpp"
 #include "GameState.hpp"
@@ -73,6 +74,7 @@ static u8    s_tripHost = 0;
 
 // ---- Doppelkampf
 static void Toast(const char *fmt, const char *name, const char *second = "");
+static u8 FindPartner(u8 keep, char *name, size_t cap);
 static Sender   s_out;                             // wartet auf den Netz-Thread
 static Receiver s_in;
 static u8       s_blobTo = 0, s_inFrom = 0;
@@ -98,6 +100,16 @@ static int      s_forgot = -1;                     // Entscheidung, wartet auf d
 static u32      s_fightEv = 0;
 static u32      s_doneEv = 0;                      // dieser Kampf ist schon vorbereitet
 
+// ---- Besiegte Trainer teilen (CoopShare.hpp). Eigene Warteschlange: die des Kampfes wird bei jedem Kampf geleert
+static TrainerShare s_share;
+static Sender   s_shareOut;
+static Receiver s_shareIn;
+static u8       s_shareTo = 0, s_shareFrom = 0;
+static bool     s_shareNew = false, s_shareGot = false, s_shareOk = true;
+static u64      s_shareAt = 0;
+static const u32 EVENTWORK_OFF = 0x13140, EV_FLAGS = 0x2F4, TRAINER_FLAG = 0x6CC;   // im Spielstand: Schalter der Ereignisse
+static const u32 MMM_LIST = 0x369C, MMM_COUNT = 0x36A0, MM_SIZE = 0xAB0;            // Figuren der Karte
+
 bool SendBlob(u8 kind, const void *data) {
     Lock l(s_mutex);
     if (!s_blobTo) return false;
@@ -121,6 +133,83 @@ static void PumpBlobs() {                          // Netz-Thread, je Durchlauf 
         UiSendRaw(MMO_PKT_EVENT_RESP, to, BLOB_BTYPE, f, m);
     }
 }
+static void PumpShare(u64 now) {                   // Netz-Thread: bei Aenderung, neuem Mitspieler und alle 20 Sekunden
+    char name[16];
+    u8 to = FindPartner(s_shareTo, name, sizeof(name));
+    for (int i = 0; i < 2; i++) {
+        u8 f[FRAG];
+        {
+            Lock l(s_mutex);
+            if (to != s_shareTo) { s_shareTo = to; s_shareOut.Clear(); s_shareAt = 0; }
+            if (!to || !s_share.Known() || s_out.Pending()) return;
+            if (!s_shareOut.Pending() && (s_shareNew || !s_shareAt || now - s_shareAt > 20000)) {
+                Beaten b;
+                s_share.Make(Config::KoopHost(), b);
+                s_shareOut.Put(B_BEATEN, &b);
+                s_shareNew = false; s_shareAt = now;
+            }
+            if (!s_shareOut.Next(f)) return;
+        }
+        char m[20];
+        memcpy(m, MAGIC, MAGIC_LEN);
+        memcpy(m + MAGIC_LEN, f + 16, FRAG - 16);
+        UiSendRaw(MMO_PKT_EVENT_RESP, to, BLOB_BTYPE, f, m);
+    }
+}
+static void OnShare(u8 id, const u8 f[FRAG]) {     // mit Lock
+    if (id != s_shareFrom) { s_shareIn.Clear(); s_shareFrom = id; }
+    if (s_shareIn.Feed(f) != B_BEATEN) return;
+    Beaten b;
+    memcpy(&b, s_shareIn.Data(), sizeof(b));
+    int n = s_share.Take(b);
+    if (n) Log::Write("koop: %d besiegte Trainer von J%u%s", n, (unsigned)id, b.full ? " (Host)" : "");
+    if (n && n <= 3 && s_shareGot) Toast("Trainer besiegt!", "", "Gilt jetzt fuer euch beide");
+    s_shareGot = true;
+}
+
+// Spiel-Thread, solange der Spieler auf der Karte ist
+void ShareFrame(u32 gm, u32 mmm, bool free, u64 now) {
+    if (!s_shareOk) return;
+    u32 ew = *(volatile u32 *)gm + EVENTWORK_OFF;
+    static u32 checked = 0;
+    if (ew != checked) {
+        static const u32 kVt = 0x005DF40C;                  // Klasse EventWork; Omega Rubin 8 Bytes weiter
+        if (!Process::CheckAddress(ew & ~0xFFFu, MEMPERM_READ) || !Process::CheckAddress((ew + 0x500) & ~0xFFFu, MEMPERM_READ)) return;
+        u32 vt = *(volatile u32 *)ew;
+        if (vt != kVt && vt != kVt + 8) { s_shareOk = false; Log::Write("koop: Trainer teilen aus (%08lX)", (unsigned long)vt); return; }
+        checked = ew;
+        Log::Write("koop: Trainer teilen bereit (%s)", Config::KoopHost() ? "Host" : "Mitspieler");
+    }
+    volatile u8 *flags = (volatile u8 *)(ew + EV_FLAGS);
+    static u64 next = 0;
+    if (now >= next) {
+        next = now + 500;
+        u8 own[TRAINER_BYTES];
+        for (int i = 0; i < TRAINERS; i++) {
+            u32 f = TRAINER_FLAG + i;
+            if (!(i & 7)) own[i >> 3] = 0;
+            own[i >> 3] |= (flags[f >> 3] >> (f & 7) & 1) << (i & 7);
+        }
+        Lock l(s_mutex);
+        if (s_share.Own(own)) s_shareNew = true;
+    }
+    if (!free || !s_share.Any()) return;
+    u32 list = *(volatile u32 *)(mmm + MMM_LIST), n = *(volatile u16 *)(mmm + MMM_COUNT);
+    if ((list & 3) || !n || n > 256 || !Process::CheckAddress(list & ~0xFFFu, MEMPERM_READ) ||
+        !Process::CheckAddress((list + n * MM_SIZE - 4) & ~0xFFFu, MEMPERM_READ)) return;
+    for (u32 i = 0; i < n; i++) {
+        u32 mm = list + i * MM_SIZE;
+        if (!(*(volatile u32 *)(mm + 4) & 1)) continue;
+        u16 type = *(volatile u16 *)(mm + 0x14);
+        int t = type == 2 || type == 0x14 ? TrainerOf(*(volatile u16 *)(mm + 0x18)) : -1;
+        if (!s_share.Shared(t)) continue;
+        u32 f = TRAINER_FLAG + t;
+        if (flags[f >> 3] >> (f & 7) & 1) continue;
+        flags[f >> 3] |= 1 << (f & 7);
+        Log::Write("koop: Trainer %d gilt jetzt als besiegt", t);
+    }
+}
+
 static void OnBlob(u8 id, u8 kind, const u8 *d, u64 now) {   // mit Lock
     if (kind == B_TEAM) {
         memcpy(&s_team, d, sizeof(s_team));
@@ -415,7 +504,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 6 (Attacken, Entwicklung, Items), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 7 (besiegte Trainer teilen), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
@@ -478,6 +567,7 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
             u8 f[FRAG];
             memcpy(f, &p.map_id, 16);
             memcpy(f + 16, p.msg + MAGIC_LEN, FRAG - 16);
+            if (f[0] == B_BEATEN) { OnShare(id, f); return true; }
             if (id != s_inFrom) { s_in.Clear(); s_inFrom = id; }
             u8 kind = s_in.Feed(f);
             if (kind == B_CHOICE) { Choice c; memcpy(&c, s_in.Data(), sizeof(c)); if (id == s_blobTo) CoopFight::OnChoice(c); }
@@ -500,7 +590,7 @@ bool OnPacket(const PlayerPacket &p, const char *name, u64 now) {
 
 static void GuestDone() { s_pick.Stop(); s_guestFight = false; }          // mit Lock
 void OnLeave(u8 id) { Lock l(s_mutex); s_logic.OnLeave(id); if (id == s_blobTo) { GuestDone(); s_out.Clear(); s_blobTo = 0; } }
-void OnSessionLost() { Lock l(s_mutex); s_logic.OnLost(); GuestDone(); s_out.Clear(); s_blobTo = 0; }
+void OnSessionLost() { Lock l(s_mutex); s_shareTo = 0; s_shareOut.Clear(); s_logic.OnLost(); GuestDone(); s_out.Clear(); s_blobTo = 0; }
 void Tick(u64 now, bool canJoin) {
     s_canJoin = canJoin;
     {
@@ -510,6 +600,7 @@ void Tick(u64 now, bool canJoin) {
         if (s_guestFight && now - s_guestSince > 180000) s_guestFight = false;
     }
     PumpBlobs();
+    PumpShare(now);
 }
 
 static int Width(const char *s) { return (int)OSD::GetTextWidth(true, s); }
