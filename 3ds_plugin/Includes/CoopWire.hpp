@@ -26,18 +26,21 @@ struct Team {                                   // Gast -> Host, nach dem Ja
 };
 struct AskMove { uint16_t id; uint8_t pp, ppMax, flags; };   // flags: Bit 0-3 waehlbare Ziele (Pos), Bit 7 einsetzbar
 struct AskMon  { uint16_t species; uint8_t level, hp; };     // hp in %, 0 = besiegt / leer
+struct AskSwap { AskMon mon; uint8_t member; };              // species 0 = Platz leer; member = Platz im Team
 struct Ask {                                    // Host -> Gast: du bist dran
     uint8_t  id, seconds;
     uint16_t species, hp, hpMax;
-    uint8_t  level, bench;                      // bench = noch kampffaehige Pokemon auf der Bank
+    uint8_t  level, flags;                      // ASK_*
     AskMove  move[MOVES];
     AskMon   mon[4];                            // nach Pos
+    AskSwap  swap[TEAM_MAX - 1];                // zum Einwechseln
 };
-struct Choice { uint8_t id, move, target; };    // target 0xFF = keins gewaehlt
+struct Choice { uint8_t id, move, target; };    // move ab SWAP: wechseln zu Teamplatz move - SWAP; target 0xFF = keins gewaehlt
 struct Over   { uint8_t id; };
 #pragma pack(pop)
 
-static const uint8_t MOVE_OK = 0x80, NO_TARGET = 0xFF;
+static const uint8_t MOVE_OK = 0x80, NO_TARGET = 0xFF, SWAP = 0x10;
+static const uint8_t ASK_CAN_SWAP = 1, ASK_MUST_SWAP = 2;     // darf wechseln / muss jemanden schicken
 static const int FRAG = 31, FRAG_DATA = 28;
 
 inline int BlobSize(uint8_t kind) {
@@ -129,13 +132,16 @@ inline uint8_t TargetMask(int type) {
 // Auswahl des Gastes: Attacke, dann (wenn es mehr als eins gibt) das Ziel
 class Picker {
 public:
-    enum Step : uint8_t { P_OFF, P_MOVE, P_TARGET };
-    enum Pad : uint8_t { UP, DOWN, LEFT, RIGHT, OK, BACK };
-    void Start(const Ask &a) { ask = a; step = P_MOVE; if (move >= MOVES || !Usable(move)) for (move = 0; move < MOVES - 1 && !Usable(move); move++) {} }
+    enum Step : uint8_t { P_OFF, P_MOVE, P_TARGET, P_SWAP };
+    enum Pad : uint8_t { UP, DOWN, LEFT, RIGHT, OK, BACK, OTHER };
+    void Start(const Ask &a) { ask = a; swap = 0; if (Must()) { step = P_SWAP; return; } step = P_MOVE; if (move >= MOVES || !Usable(move)) for (move = 0; move < MOVES - 1 && !Usable(move); move++) {} }
     void Stop() { step = P_OFF; }
     Step State() const { return step; }
     int  Move() const { return move; }
     int  Target() const { return target; }
+    int  Swap() const { return swap; }
+    bool Must() const { return (ask.flags & ASK_MUST_SWAP) != 0; }
+    bool CanSwap() const { return (ask.flags & (ASK_CAN_SWAP | ASK_MUST_SWAP)) && ask.swap[0].mon.species; }
     const Ask &View() const { return ask; }
     bool Usable(int m) const { return (ask.move[m].flags & MOVE_OK) != 0; }
     uint8_t Mask(int m) const {                 // waehlbare Ziele, die noch stehen
@@ -145,6 +151,15 @@ public:
     }
     // true = fertig, Auswahl in out
     bool Press(Pad k, Choice &out) {
+        if (step == P_SWAP) {
+            if ((k == BACK || k == OTHER) && !Must()) { step = P_MOVE; return false; }
+            if ((k == LEFT || k == RIGHT || k == UP || k == DOWN) && ask.swap[swap ^ 1].mon.species) swap ^= 1;
+            if (k != OK || !ask.swap[swap].mon.species) return false;
+            out = Choice{ ask.id, (uint8_t)(SWAP + ask.swap[swap].member), NO_TARGET };
+            step = P_OFF;
+            return true;
+        }
+        if (step == P_MOVE && k == OTHER) { if (CanSwap()) step = P_SWAP; return false; }
         if (step == P_MOVE) {
             int m = move;
             if (k == LEFT || k == RIGHT) m ^= 1;
@@ -176,7 +191,7 @@ public:
 private:
     Ask ask = {};
     Step step = P_OFF;
-    int move = 0, target = POS_FOE1;
+    int move = 0, target = POS_FOE1, swap = 0;
 };
 
 } // namespace Coop

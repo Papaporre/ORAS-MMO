@@ -6,7 +6,7 @@ using namespace Coop;
 #define CHECK(x) do { if (!(x)) { printf("FEHLER Zeile %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 int main() {
-    CHECK(sizeof(Team) == 784 && sizeof(Ask) == 46 && sizeof(Choice) == 3);
+    CHECK(sizeof(Team) == 784 && sizeof(Ask) == 56 && sizeof(Choice) == 3);
     CHECK(Crc32((const uint8_t *)"123456789", 9) == 0xCBF43926u);
     static Sender s; static Receiver r;
     uint8_t f[FRAG];
@@ -54,5 +54,17 @@ int main() {
     a.mon[POS_FOE1].hp = 0; a.mon[POS_HOST].hp = 0; p.Start(a);      // nur noch ein Ziel: ohne Nachfrage
     CHECK(p.Press(Picker::OK, o) && o.target == POS_FOE2);
     a.move[0].flags &= (uint8_t)~MOVE_OK; p.Start(a); CHECK(p.Move() == 2);
+    // Wechseln
+    p.Start(a); p.Press(Picker::OTHER, o); CHECK(p.State() == Picker::P_MOVE);          // niemand auf der Bank
+    a.swap[0] = AskSwap{ { 25, 20, 100 }, 1 }; p.Start(a);
+    p.Press(Picker::OTHER, o); CHECK(p.State() == Picker::P_MOVE);                       // darf nicht (festgehalten)
+    a.flags = ASK_CAN_SWAP; p.Start(a);
+    CHECK(!p.Press(Picker::OTHER, o) && p.State() == Picker::P_SWAP);
+    p.Press(Picker::RIGHT, o); CHECK(p.Swap() == 0);                                     // nur einer da
+    p.Press(Picker::BACK, o); CHECK(p.State() == Picker::P_MOVE); p.Press(Picker::OTHER, o);
+    CHECK(p.Press(Picker::OK, o) && o.move == SWAP + 1 && o.id == 7 && p.State() == Picker::P_OFF);
+    a.swap[1] = AskSwap{ { 6, 20, 50 }, 2 }; a.flags = ASK_MUST_SWAP; p.Start(a);
+    CHECK(p.State() == Picker::P_SWAP); CHECK(!p.Press(Picker::BACK, o) && p.State() == Picker::P_SWAP);
+    p.Press(Picker::DOWN, o); CHECK(p.Swap() == 1); CHECK(p.Press(Picker::OK, o) && o.move == SWAP + 2);
     puts("alles ok");
 }

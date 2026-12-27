@@ -181,6 +181,9 @@ Built Build(u32 ev, u32 gs, const Team *team, const char *name) {
 // =============================================================================================
 static const u32 LIT_A = 0x0019C1D4, OFF_A = 0x2F6C, LIT_B = 0x0019C0BC, OFF_B = 0x340A8;   // Verweise von code.bin auf DllBattle
 static const u32 OFF_AI = 0xD0C8, OFF_AI_SLOT = 0xDBCAC, OFF_AUTO_TARGET = 0x77C84;
+static const u32 OFF_NEXT = 0xE31C, OFF_NEXT_SLOT1 = 0xDBCE4, OFF_NEXT_SLOT2 = 0xDBD00;   // naechstes Pokemon: nach K.o. / nach Attacken wie Kehrtwende
+static const u32 OFF_BENCH = 0x79034, OFF_HELD = 0x79458, OFF_ITEM = 0x796BC;             // wer kann rein, wird es festgehalten, getragenes Item
+static const u32 ITEM_SHED_SHELL = 0x127, NOT_HELD = 5;
 static const u32 THINK_MS = 45000;
 
 static Mutex s_m;
@@ -189,6 +192,7 @@ static bool s_hooked = false, s_told = false;
 static u32  s_base = 0, s_event = 0;
 static u8   s_id = 0;
 static bool s_open = false, s_answered = false;             // Frage gestellt / Antwort da
+static bool s_must = false;                                  // die Frage ist: wen schickst du als naechstes?
 static u64  s_since = 0;
 static Choice s_choice;
 
@@ -200,15 +204,27 @@ static u32 Front(u32 con, int client) {                     // Kaempfer eines Te
 }
 static u8 Percent(u32 hp, u32 max) { return !hp || !max ? 0 : hp >= max ? 100 : (u8)(hp * 100 / max ? hp * 100 / max : 1); }
 
-static void MakeAsk(u32 client, Ask &a) {
+static void MakeAsk(u32 client, Ask &a, bool must = false) {
     memset(&a, 0, sizeof(a));
-    u32 mon = R32(client + 0xC), con = R32(client + 8), ai = R32(client + 0x1C8);
+    u32 con = R32(client + 8), ai = R32(client + 0x1C8), mon = must ? Front(con, 2) : R32(client + 0xC);
+    if (!mon) return;
     a.id = s_id;
     a.seconds = THINK_MS / 1000;
     a.species = R16(mon + 0xC); a.level = R8(mon + 0x18); a.hp = R16(mon + 0x10); a.hpMax = R16(mon + 0xE);
     u32 team = con + 4 + 2 * 0x1C;
-    for (int i = 1; i < R8(team + 0x18) && i < 6; i++) if (R16(R32(team + i * 4) + 0x10)) a.bench++;
-    int n = R8(mon + 0x152);
+    u8 list[8] = {};
+    int free = (int)(((F2)(s_base + OFF_BENCH))(client, (u32)list) & 0xFF);
+    for (int i = 0, k = 0; i < free && i < 6 && k < TEAM_MAX - 1; i++) {
+        u32 m = list[i] < R8(team + 0x18) ? R32(team + list[i] * 4) : 0;
+        if (m) a.swap[k++] = AskSwap{ { R16(m + 0xC), R8(m + 0x18), Percent(R16(m + 0x10), R16(m + 0xE)) }, list[i] };
+    }
+    if (must) a.flags = ASK_MUST_SWAP;
+    else {
+        u32 who[2] = {};
+        if (((F2)(s_base + OFF_ITEM))(mon, R32(client + 0x40)) == ITEM_SHED_SHELL ||
+            ((F4)(s_base + OFF_HELD))(client, mon, (u32)&who[0], (u32)&who[1]) == NOT_HELD) a.flags = ASK_CAN_SWAP;
+    }
+    int n = must ? 0 : R8(mon + 0x152);
     for (int i = 0; i < n && i < MOVES; i++) {
         u32 w = mon + 0x11C + i * 14;
         AskMove &m = a.move[i];
@@ -225,12 +241,67 @@ static void MakeAsk(u32 client, Ask &a) {
 static bool Apply(u32 client, const Choice &c) {
     Ask a;
     MakeAsk(client, a);
+    if (c.move >= SWAP) {
+        for (const AskSwap &w : a.swap) if ((a.flags & ASK_CAN_SWAP) && w.mon.species && w.member == c.move - SWAP) {
+            W32(R32(client + 0x10), 3 | (u32)w.member << 7);   // 3 = wechseln, eigener Platz 0, Teamplatz
+            return true;
+        }
+        return false;
+    }
     if (c.move >= MOVES || !(a.move[c.move].flags & MOVE_OK)) return false;
     u32 mon = R32(client + 0xC), waza = a.move[c.move].id, target;
     if (c.target < 4 && (a.move[c.move].flags >> c.target & 1) && a.mon[c.target].hp) target = c.target;
     else target = ((F4)(s_base + OFF_AUTO_TARGET))(R32(client), R32(client + 8), mon, waza) & 0xF;
     W32(R32(client + 0x10), 1 | target << 4 | waza << 8);    // 1 = Attacke, Ziel, Nummer der Attacke
     return true;
+}
+
+static void NewQuestion(u64 now, bool must) {
+    Lock l(s_m);
+    s_id++; s_open = true; s_answered = false; s_must = must; s_since = now;
+}
+
+// Naechstes Pokemon des Mitspielers. Die Funktion des Spiels entscheidet zuerst selbst; ihr Ergebnis bleibt stehen, bis der
+// Mitspieler jemanden schickt, und gilt, wenn er nicht antwortet.
+static u32 NextHook(u32 client, u32 *seq) {
+    AiFn orig = (AiFn)(s_base + OFF_NEXT);
+    if (!s_run || R8(client + 0x90) != 2) return orig(client, seq);
+    u64 now = osGetTime();
+    u32 cmd = client + 0xF4;
+    if (!s_open || !s_must) {
+        u32 r = orig(client, seq);
+        if (!r || R8(client + 0xA0) != 1 || (R32(cmd) & 0xF) != 3 || !FighterHere()) return r;
+        Ask a;
+        NewQuestion(now, true);
+        MakeAsk(client, a, true);
+        if (!a.swap[1].mon.species) { Lock l(s_m); s_open = false; return r; }     // nur einer uebrig: nichts zu waehlen
+        SendBlob(B_ASK, &a);
+        Log::Write("koop: Mitspieler schickt sein naechstes Pokemon (#%u)", (unsigned)a.id);
+        return 0;
+    }
+    Choice c;
+    bool got;
+    {
+        Lock l(s_m);
+        got = s_answered;
+        c = s_choice;
+    }
+    if (got) {
+        Ask a;
+        MakeAsk(client, a, true);
+        for (const AskSwap &w : a.swap) if (w.mon.species && c.move == SWAP + w.member) {
+            W32(cmd, (R32(cmd) & 0x7F) | (u32)w.member << 7);
+            Log::Write("koop: Mitspieler schickt Teamplatz %u", (unsigned)w.member + 1);
+        }
+    } else {
+        if (now - s_since <= THINK_MS && FighterHere()) return 0;
+        Log::Write("koop: keine Auswahl, KI schickt jemanden");
+        Over o = { s_id };
+        SendBlob(B_OVER, &o);
+    }
+    Lock l(s_m);
+    s_open = false;
+    return 1;
 }
 
 static u32 AiHook(u32 client, u32 *seq) {
@@ -243,10 +314,7 @@ static u32 AiHook(u32 client, u32 *seq) {
     u64 now = osGetTime();
     if (!s_open) {
         Ask a;
-        {
-            Lock l(s_m);
-            s_id++; s_open = true; s_answered = false; s_since = now;
-        }
+        NewQuestion(now, false);
         MakeAsk(client, a);
         SendBlob(B_ASK, &a);
         Log::Write("koop: Mitspieler ist dran (#%u, Pokemon %u, KP %u/%u)", (unsigned)a.id, (unsigned)a.species, (unsigned)a.hp, (unsigned)a.hpMax);
@@ -260,7 +328,8 @@ static u32 AiHook(u32 client, u32 *seq) {
     }
     if (got) {
         if (s_since && Apply(client, c)) {
-            Log::Write("koop: Mitspieler waehlt Attacke %u, Ziel %u", (unsigned)c.move + 1, (unsigned)c.target);
+            if (c.move >= SWAP) Log::Write("koop: Mitspieler wechselt zu Teamplatz %u", (unsigned)c.move - SWAP + 1);
+            else Log::Write("koop: Mitspieler waehlt Attacke %u, Ziel %u", (unsigned)c.move + 1, (unsigned)c.target);
             Lock l(s_m);
             s_open = false;
             *seq = 3;
@@ -301,7 +370,12 @@ void HookBattleModule() {
     u32 base = a - OFF_A;
     static const u32 kAi[4] = { 0xE92D4FF0, 0xE1A04000, 0xE24DD02C, 0xE1A05001 };
     static const u32 kTarget[4] = { 0xE92D47F0, 0xE24DD010, 0xE1A08000, 0xE1A07002 };
-    if (b != base + OFF_B || (base & 0xFFF) || !GameAddr::Match(base + OFF_AI, kAi, 4) || !GameAddr::Match(base + OFF_AUTO_TARGET, kTarget, 4)) {
+    static const u32 kNext[4] = { 0xE92D4FF0, 0xE24DD01C, 0xE1A04000, 0xE280A0A2 };
+    static const u32 kBench[4] = { 0xE92D5FF0, 0xE1A06000, 0xE3A09001, 0xE1A0B001 };
+    static const u32 kHeld[4] = { 0xE92D4FF0, 0xE1A06000, 0xE1A08001, 0xE24DD00C };
+    static const u32 kItem[4] = { 0xE92D4010, 0xE1A04000, 0xE5910290, 0xE3500000 };
+    if (b != base + OFF_B || (base & 0xFFF) || !GameAddr::Match(base + OFF_NEXT, kNext, 4) || !GameAddr::Match(base + OFF_BENCH, kBench, 4) ||
+        !GameAddr::Match(base + OFF_HELD, kHeld, 4) || !GameAddr::Match(base + OFF_ITEM, kItem, 4) || !GameAddr::Match(base + OFF_AI, kAi, 4) || !GameAddr::Match(base + OFF_AUTO_TARGET, kTarget, 4)) {
         s_told = true;
         Log::Write("koop: Kampfmodul passt nicht (%08lX), Partner bleibt KI", (unsigned long)base);
         return;
@@ -312,6 +386,9 @@ void HookBattleModule() {
     s_base = base;
     s_hooked = SafePatch::Code32(base + OFF_AI_SLOT, (u32)AiHook) && R32(base + OFF_AI_SLOT) == (u32)AiHook;
     if (!s_hooked) s_told = true;
+    const u32 next[2] = { base + OFF_NEXT_SLOT1, base + OFF_NEXT_SLOT2 };
+    if (s_hooked) for (u32 at : next)
+        if (R32(at) != base + OFF_NEXT || !SafePatch::Code32(at, (u32)NextHook)) Log::Write("koop: naechstes Pokemon bleibt KI (%08lX)", (unsigned long)at);
     Log::Write("koop: Kampfmodul bei %08lX, Steuerung durch den Mitspieler %s", (unsigned long)base, s_hooked ? "an" : "AUS");
 }
 

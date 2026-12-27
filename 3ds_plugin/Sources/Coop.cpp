@@ -334,7 +334,7 @@ static u32 BattleUpdateHook(u32 ev, u32 gs) {
 }
 
 bool Install() {
-    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 3 (Doppelkampf), Bau %s", BUILD);
+    Log::Write("koop: Plugin mit Koop-Kaempfen, Schritt 4 (Wechseln), Bau %s", BUILD);
     if (!GameHook::Active()) { Log::Write("koop: aus, Spielversion passt nicht"); return false; }   // nichts anfassen
     static const u32 kHead[4] = { 0xE92D41F0, 0xE1A04000, 0xE1A05001, 0xE5900018 };   // push / mov / mov / ldr [r0,#0x18]
     u32 at = GameAddr::Find(FN_BATTLE_UPDATE, kHead, 4);
@@ -472,6 +472,21 @@ static void DrawPick(const Screen &s, const Picker &p, int left) {
         Label(s, MonName(a.mon[pos].species), x + 5, 86, can && a.mon[pos].hp ? Color::White : dim);
         Bar(s, x + 5, 108, 114, a.mon[pos].hp);
     }
+    if (p.State() == Picker::P_SWAP) {
+        Label(s, p.Must() ? "Wen schickst du als naechstes?" : "Wechseln zu:", 12, 124, Color::White);
+        for (int i = 0; i < TEAM_MAX - 1; i++) {
+            const AskMon &m = a.swap[i].mon;
+            int x = 10 + i * 192;
+            s.DrawRect((u32)x, 146, 188, 56, m.species && p.Swap() == i ? sel : box, true);
+            if (!m.species) continue;
+            Label(s, MonName(m.species), x + 8, 150, Color::White);
+            snprintf(t, sizeof(t), "Lv.%u   KP %u%%", (unsigned)m.level, (unsigned)m.hp);
+            Label(s, t, x + 8, 168, line);
+            Bar(s, x + 8, 190, 170, m.hp);
+        }
+        Label(s, p.Must() ? "Steuerkreuz + A" : "A: wechseln   B: zurueck", 12, 214, line);
+        return;
+    }
     for (int i = 0; i < MOVES; i++) {
         int x = 10 + (i & 1) * 192, y = 124 + (i >> 1) * 42;
         const AskMove &m = a.move[i];
@@ -484,7 +499,7 @@ static void DrawPick(const Screen &s, const Picker &p, int left) {
         snprintf(t, sizeof(t), "AP %u/%u", (unsigned)m.pp, (unsigned)m.ppMax);
         Label(s, t, x + 6, y + 19, p.Usable(i) ? line : dim);
     }
-    Label(s, aim ? "Welches Ziel?   A: los   B: zurueck" : "Dein Zug!   Steuerkreuz + A", 12, 214, line);
+    Label(s, aim ? "Welches Ziel?   A: los   B: zurueck" : p.CanSwap() ? "Dein Zug!   A: Attacke   X: wechseln" : "Dein Zug!   Steuerkreuz + A", 12, 214, line);
 }
 
 bool Draw(const Screen &top, u64 now) {
@@ -505,13 +520,13 @@ bool Draw(const Screen &top, u64 now) {
         static bool was = false;
         if (pick && was) {                                  // erst ab dem zweiten Bild: kein gehaltener Knopf zaehlt
             static const struct { u32 key; Picker::Pad pad; } kPad[] = { { Key::DPadUp, Picker::UP }, { Key::DPadDown, Picker::DOWN },
-                { Key::DPadLeft, Picker::LEFT }, { Key::DPadRight, Picker::RIGHT }, { Key::A, Picker::OK }, { Key::B, Picker::BACK } };
+                { Key::DPadLeft, Picker::LEFT }, { Key::DPadRight, Picker::RIGHT }, { Key::A, Picker::OK }, { Key::B, Picker::BACK }, { Key::X, Picker::OTHER } };
             for (const auto &k : kPad) if ((pressed & k.key) && s_pick.Press(k.pad, c)) { done = true; break; }
         }
         was = pick;
         if (done) {
             if (s_blobTo) s_out.Put(B_CHOICE, &c);
-            Log::Write("koop: Auswahl geschickt: Attacke %u, Ziel %u", (unsigned)c.move + 1, (unsigned)c.target);
+            Log::Write("koop: Auswahl geschickt: %s %u, Ziel %u", c.move >= SWAP ? "Teamplatz" : "Attacke", (unsigned)(c.move & (SWAP - 1)) + 1, (unsigned)c.target);
         }
         pick = s_pick.State() != Picker::P_OFF;
         if (pick) { view = s_pick; left = s_pickUntil > now ? (int)((s_pickUntil - now) / 1000) : 0; }
@@ -585,7 +600,7 @@ bool Draw(const Screen &top, u64 now) {
             } else lSince = 0;
         }
         if (!a[0] && s_guestFight) snprintf(a, sizeof(a), "Doppelkampf laeuft, gleich bist du dran");
-        if (!a[0] && CoopFight::Choosing(left)) snprintf(a, sizeof(a), "%s waehlt eine Attacke ... %d s", s_partnerName, left);
+        if (!a[0] && CoopFight::Choosing(left)) snprintf(a, sizeof(a), "%s ist dran ... %d s", s_partnerName, left);
         if (!a[0] && s_toast[0]) {
             if (now - s_toastAt < (s_toast2[0] ? 5000 : 3500)) { snprintf(a, sizeof(a), "%s", s_toast); snprintf(b, sizeof(b), "%s", s_toast2); }
             else s_toast[0] = 0;
