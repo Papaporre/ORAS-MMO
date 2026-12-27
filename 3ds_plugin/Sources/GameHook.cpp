@@ -237,7 +237,7 @@ static void UpdateNatives(const Frame &f) {
             hdr[0] = objId;
             hdr[1] = (w.model == MMO_MODEL_MAY) ? 171 : 172;   // HEROINE_RS / HERO_RS
             hdr[3] = 0;                                          // sin evento...
-            hdr[5] = 0;                                          // ...ni script: hablarle (A) no dispara nada
+            hdr[5] = 0x7D0;                                      // 2000 = "kein Skript" (DllField 0x223D0). Mit 0 startete A ein leeres Skript: das Spiel hing
             hdr[6] = w.dir;
             u16 gx = (u16)(w.x > 0 ? w.x / 18.f : 0), gz = (u16)(w.y > 0 ? w.y / 18.f : 0);
             memcpy((u8 *)hdr + 0x28, &gx, 2); memcpy((u8 *)hdr + 0x2A, &gz, 2); memcpy((u8 *)hdr + 0x2C, &w.h, 4);
